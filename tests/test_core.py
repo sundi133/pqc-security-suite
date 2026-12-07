@@ -1,6 +1,5 @@
 """Unit + integration tests for the crypto engine, CBOM pipeline, red-team prober,
 sandbox guardrails and MCP surface."""
-import asyncio
 import json
 import shutil
 import socket
@@ -124,7 +123,7 @@ def test_ast_scanner_finds_quantum_vulnerable_crypto(tmp_path):
     (tmp_path / "broken.py").write_text("def nope(:\n")  # must be skipped, not crash
     findings = scan_directory_ast(str(tmp_path))
     algs = sorted(f.algorithm for f in findings)
-    assert algs == ["DH", "JWT-RS256", "RSA/ECC"]
+    assert algs == ["DH", "JWT-RS256", "RSA"]
     jwt_f = next(f for f in findings if f.algorithm == "JWT-RS256")
     assert jwt_f.exposure == "external" and jwt_f.location.endswith("svc.py:7")
 
@@ -313,45 +312,11 @@ def test_sandbox_timeout_is_reported(tmp_path):
     assert res["verified"] is False and "timed out" in res["stderr"]
 
 
-# --------------------------------------------------------------------------- MCP surface
-def test_mcp_server_exposes_all_swarm_tools():
-    from src.mcp.pqc_mcp_server import mcp
-
-    names = {t.name for t in asyncio.run(mcp.list_tools())}
-    assert names == {
-        "cartographer_scan_and_cbom",
-        "redteamer_probe_endpoint",
-        "planner_generate_plan",
-        "surgeon_verify_in_sandbox",
-        "prover_and_reporter_export",
-    }
-
-
-def test_mcp_end_to_end_plan_prove_report(tmp_path):
-    from src.mcp.pqc_mcp_server import (
-        cartographer_scan_and_cbom,
-        planner_generate_plan,
-        prover_and_reporter_export,
-    )
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    (repo / "svc.py").write_text(VULNERABLE_SAMPLE)
-    cbom = cartographer_scan_and_cbom(str(repo))
-    plan = planner_generate_plan(cbom)
-    assert "JWT-RS256" in plan
-
-    out = tmp_path / "audit"
-    res = json.loads(prover_and_reporter_export(cbom, cbom, "[]", output_dir=str(out)))
-    assert res["proof"]["verified_self_check"] is True
-    assert (out / "EXECUTIVE-REPORT.md").exists()
-    assert (out / "proof-bundle.sig").stat().st_size > 3000  # ML-DSA-65 signatures are 3309 bytes
-
-
 # --------------------------------------------------------------------------- swarm
 def test_swarm_imports_and_requires_api_key(monkeypatch):
     from src.agents.swarm import run_pqc_swarm
 
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"):
+        monkeypatch.delenv(var, raising=False)
     with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
         run_pqc_swarm("/tmp")

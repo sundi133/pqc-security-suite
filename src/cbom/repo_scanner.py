@@ -1,0 +1,108 @@
+"""Whole-repository discovery with an honest coverage ledger.
+
+The ledger records what was scanned, by which detector, and, as importantly,
+what was *not* scanned (excluded dirs, oversized/binary files, unsupported file
+types, parse errors, skipped cloud scanners). Auditors need the gaps, not just hits.
+"""
+from __future__ import annotations
+
+import os
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+from src.cbom.ast_scanner import CryptoFinding, scan_python_source
+from src.cbom.polyglot_scanner import classify, scan_file
+
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", "vendor", "third_party", ".venv", "venv", "env",
+    "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "dist", "build", "target", ".gradle",
+    ".idea", ".terraform", "site-packages", "bower_components", ".next", "coverage", "audit-pack",
+}
+MAX_FILE_BYTES = 2 * 1024 * 1024
+
+
+def iter_repo_files(root: Path, extra_skip: set[Path] | None = None):
+    """Yield (path, rel_path) for every file, plus ('dir-skip', rel) markers for excluded directories."""
+    extra = {p.resolve() for p in (extra_skip or set())}
+    for dirpath, dirnames, filenames in os.walk(root):
+        keep = []
+        for d in dirnames:
+            full = Path(dirpath, d)
+            if d in SKIP_DIRS or full.resolve() in extra or full.is_symlink():
+                yield "dir-skip", full.relative_to(root).as_posix()
+            else:
+                keep.append(d)
+        dirnames[:] = sorted(keep)
+        for f in sorted(filenames):
+            full = Path(dirpath, f)
+            yield full, full.relative_to(root).as_posix()
+
+
+def scan_file_any(path: Path, rel: str) -> tuple[str | None, list[CryptoFinding]]:
+    """Scan a single file with whichever detector covers it (Python AST or polyglot)."""
+    if path.suffix.lower() == ".py":
+        return "python", scan_python_source(path.read_text(encoding="utf-8"), rel)
+    return scan_file(path, rel)
+
+
+def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tuple[list[CryptoFinding], dict]:
+    root = Path(root).resolve()
+    findings: list[CryptoFinding] = []
+    by_lang: Counter = Counter()
+    unsupported: Counter = Counter()
+    skipped_dirs: list[str] = []
+    too_large: list[str] = []
+    errors: list[dict] = []
+    files_seen = 0
+
+    for item, rel in iter_repo_files(root, extra_skip):
+        if item == "dir-skip":
+            skipped_dirs.append(rel)
+            continue
+        path: Path = item
+        if path.is_symlink() or not path.is_file():
+            continue
+        files_seen += 1
+        lang = classify(path)
+        if lang is None:
+            unsupported[path.suffix.lower() or "<none>"] += 1
+            continue
+        if path.stat().st_size > MAX_FILE_BYTES:
+            too_large.append(rel)
+            continue
+        try:
+            _, hits = scan_file_any(path, rel)
+            findings.extend(hits)
+            by_lang[lang] += 1
+        except (SyntaxError, UnicodeDecodeError, ValueError, OSError) as exc:
+            errors.append({"file": rel, "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
+
+    scanned = sum(by_lang.values())
+    ledger = {
+        "generated": datetime.now(timezone.utc).isoformat(),
+        "root": str(root),
+        "files_seen": files_seen,
+        "files_scanned": scanned,
+        "coverage_pct": round(100.0 * scanned / files_seen, 1) if files_seen else 100.0,
+        "files_scanned_by_language": dict(sorted(by_lang.items())),
+        "not_scanned": {
+            "excluded_directories": skipped_dirs,
+            "oversized_files": too_large,
+            "unsupported_extensions": dict(unsupported.most_common()),
+            "parse_errors": errors,
+        },
+        "detectors": {
+            "python": "AST (cryptography/hazmat calls, JWT algorithms)",
+            "jvm/go/javascript/csharp/rust/c-cpp": "targeted regex rules with matched-line evidence",
+            "config": "nginx/OpenSSL/HAProxy TLS groups & protocols, Terraform/CloudFormation KMS & ELB, cert-manager",
+            "certificate": "X.509 / PEM / DER public-key algorithm parsing",
+        },
+        "scanners": {"code": {"status": "ok", "findings": len(findings)}},
+        "known_limitations": [
+            "Regex detectors find direct API use; crypto chosen via runtime config or wrappers may be missed.",
+            "Transitive dependencies and compiled binaries are not inspected.",
+            "TLS settings inherited from library defaults are only visible to the live red-team probe.",
+        ],
+    }
+    return findings, ledger

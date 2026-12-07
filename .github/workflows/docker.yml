@@ -75,6 +75,31 @@ jobs:
           assert res["isolated_docker"] and res["verified"], res
           PY
 
+      - name: Agentic audit end-to-end (Docker-out-of-Docker sandbox, signed pack)
+        run: |
+          mkdir -p /tmp/e2e/repo/app /tmp/e2e/repo/tests /tmp/e2e/out && chmod 777 /tmp/e2e/out
+          touch /tmp/e2e/repo/app/__init__.py /tmp/e2e/repo/pytest.ini
+          printf 'from cryptography.hazmat.primitives.asymmetric import rsa\n\n\ndef make_key():\n    return rsa.generate_private_key(public_exponent=65537, key_size=2048)\n' > /tmp/e2e/repo/app/crypto.py
+          printf 'import socket\nfrom app.crypto import make_key\n\n\ndef test_key():\n    assert make_key()\n\n\ndef test_offline():\n    try:\n        socket.create_connection(("1.1.1.1", 443), timeout=3)\n        raise AssertionError("sandbox has network")\n    except OSError:\n        pass\n' > /tmp/e2e/repo/tests/test_crypto.py
+          cat > /tmp/e2e/run.py <<'PY'
+          import json
+          from src.agents.swarm import ScriptedAgent, run_audit
+          fix = 'import oqs\n\n\ndef make_key():\n    with oqs.KeyEncapsulation("ML-KEM-768") as kem:\n        return kem.generate_keypair()\n'
+          run_audit("/scan", "/out/pack", [], agent=ScriptedAgent([("discover", {}),
+              ("propose_fix", {"finding_id": "crypto-001", "file_path": "app/crypto.py", "new_content": fix, "rationale": "ML-KEM"}),
+              ("finalize", {})]))
+          b = json.load(open("/out/pack/proof-bundle.json"))
+          print(json.dumps(b["surgeon"], indent=1), b["readiness"])
+          assert b["surgeon"]["isolation_modes"] == ["docker"], b["surgeon"]
+          assert b["surgeon"]["remediation_patch"] == "applies cleanly"
+          assert b["readiness"]["vulnerable_after"] == 0
+          PY
+          docker run --rm --group-add "$(stat -c %g /var/run/docker.sock)" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v /tmp/e2e/repo:/scan:ro -v /tmp/e2e/out:/out -v /tmp/e2e/run.py:/tmp/run.py:ro \
+            pqc-security-suite:latest python /tmp/run.py
+          docker run --rm -v /tmp/e2e/out:/out pqc-security-suite:latest python -m src.agents.verify /out/pack/audit-pack.zip
+
       # ---- Publish: push this platform's image by digest; the `publish` job stitches
       # ---- both digests into one multi-arch tag. Only runs after every test above passed.
       - name: Log in to GHCR

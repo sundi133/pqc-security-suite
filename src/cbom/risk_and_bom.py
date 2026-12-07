@@ -9,8 +9,19 @@ def score_hndl_risk(f: CryptoFinding) -> dict:
     score = 40
     score += 35 if f.exposure == "external" else (30 if f.exposure == "data_at_rest" else 15)
     score += 25 if f.data_ttl_years >= 10 else (15 if f.data_ttl_years >= 5 else 0)
-    priority = "P0-CRITICAL" if score >= 85 else ("P1-HIGH" if score >= 65 else "P2-MEDIUM")
-    return {"priority": priority, "score": min(score, 100)}
+    if f.primitive == "signature":
+        # Signatures can't be harvested now and decrypted later: they only become forgeable
+        # once a quantum computer exists, so they rank below key establishment / encryption.
+        score -= 20
+    if score >= 85:
+        priority = "P0-CRITICAL"
+    elif score >= 65:
+        priority = "P1-HIGH"
+    elif score >= 50:
+        priority = "P2-MEDIUM"
+    else:
+        priority = "P3-LOW"
+    return {"priority": priority, "score": max(0, min(score, 100))}
 
 
 def build_cyclonedx_1_7_cbom(findings: list[CryptoFinding]) -> dict:
@@ -19,7 +30,7 @@ def build_cyclonedx_1_7_cbom(findings: list[CryptoFinding]) -> dict:
         risk = score_hndl_risk(f)
         components.append({
             "type": "cryptographic-asset",
-            "bom-ref": f"crypto-{f.source}-{idx}",
+            "bom-ref": f"crypto-{idx:03d}",
             "name": f.algorithm,
             "cryptoProperties": {
                 "assetType": "algorithm",
@@ -35,6 +46,11 @@ def build_cyclonedx_1_7_cbom(findings: list[CryptoFinding]) -> dict:
                 {"name": "pqc:hndl-priority", "value": risk["priority"]},
                 {"name": "pqc:hndl-score", "value": str(risk["score"])},
                 {"name": "pqc:remediation", "value": f.remediation_hint},
+                {"name": "pqc:primitive", "value": f.primitive},
+                {"name": "pqc:exposure", "value": f.exposure},
+                {"name": "pqc:data-ttl-years", "value": str(f.data_ttl_years)},
+                *([{"name": "pqc:detector", "value": f.detector}] if getattr(f, "detector", "") else []),
+                *([{"name": "pqc:evidence", "value": f.evidence}] if getattr(f, "evidence", "") else []),
             ],
         })
     return {

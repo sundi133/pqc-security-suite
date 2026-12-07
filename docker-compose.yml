@@ -32,8 +32,29 @@ services:
     profiles: ["tools"]
 
   # MCP server over stdio (for Claude Desktop / Cursor: `docker compose run --rm -i mcp`).
+  # The MCP client's model becomes the agent; mount repos and output dirs it should reach.
   mcp:
     <<: *pqc-image
     command: python -m src.mcp.pqc_mcp_server
     stdin_open: true
+    profiles: ["tools"]
+
+  # Autonomous audit of a customer repo (Gemini drives it; every action is guarded and signed):
+  #   TARGET_REPO=/path/to/repo docker compose run --rm audit --repo /scan --out /out/pack --host api.example.com
+  # Root is only used to reach the Docker socket so fixes are verified in --network none sandbox
+  # containers; those sandbox containers run unprivileged. Drop the socket mount to fall back to
+  # (weaker, clearly labelled) process isolation.
+  audit:
+    <<: *pqc-image
+    entrypoint: ["python", "-m", "src.agents.swarm"]
+    user: "0:0"
+    environment:
+      - GEMINI_API_KEY
+      - GOOGLE_API_KEY
+      - PQC_SIGNING_KEY=/keys/prover.key
+    volumes:
+      - ${TARGET_REPO:-./}:/scan:ro
+      - ./audit-out:/out
+      - ./keys:/keys
+      - /var/run/docker.sock:/var/run/docker.sock
     profiles: ["tools"]

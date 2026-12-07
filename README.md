@@ -2,15 +2,107 @@
 
 [![docker-build-and-test](https://github.com/sundi133/pqc-security-suite/actions/workflows/docker.yml/badge.svg)](https://github.com/sundi133/pqc-security-suite/actions/workflows/docker.yml)
 
-Autonomous Post-Quantum Cryptography (PQC) security platform featuring:
+Autonomous Post-Quantum Cryptography (PQC) security suite: AST/KMS/K8s CycloneDX 1.7 CBOM discovery, hybrid ML-KEM/ML-DSA crypto-agility, sandboxed AI remediation, and ML-DSA signed audit proofs.
+
+## The agentic pipeline
+
+```
+[Cartographer] ──► cbom-before.json + coverage-ledger.json
+      │              Python AST + Java/Kotlin, Go, JS/TS, C#, Rust, C/C++, nginx/OpenSSL/HAProxy,
+      │              Terraform/CloudFormation, cert-manager, X.509/PEM certs, AWS KMS, K8s TLS secrets
+[Red-Teamer]   ──► endpoint-transcripts.json (X25519MLKEM768 / MTU drop / origin gap, raw openssl transcripts)
+      │
+[Planner]      ──► REMEDIATION-PLAN.md (P0–P3 sequenced by HNDL risk, NIST IR 8547 / CNSA 2.0 + analyst notes)
+      │
+[Surgeon]      ──► patches/NNN-<finding>.patch + remediation.patch (git-apply ready)
+      │              each fix: sandboxed tests (--network none) + re-scan + automatic rollback on failure
+[Prover]       ──► ML-DSA-65 signed proof-bundle.json + cbom-after.json (real re-scan of the fixed tree)
+      │
+[Reporter]     ──► EXECUTIVE-REPORT.md + audit-pack.zip  (verify: python -m src.agents.verify)
+```
+
+An LLM (Gemini by default, or any MCP client such as Claude Desktop / Cursor) drives the investigation and
+writes the fixes. **Every action goes through `AuditSession`, which enforces the guardrails in code, not in
+the prompt:**
+
+| Guardrail | How it is enforced |
+|---|---|
+| Customer repo is never modified | Fixes land in a private workspace copy and are emitted as patches; output dir must be outside the repo |
+| Probe only approved hosts | `probe_endpoint` refuses anything not passed with `--host` / `--origin` |
+| Fixes must actually work | Operator-defined test command runs in a `--network none`, read-only, cap-dropped container; the agent cannot change the command or edit test files |
+| Fixes must actually remove the risk | The changed file is re-scanned: the finding must disappear and no new quantum-vulnerable crypto may appear; otherwise rolled back (max 3 attempts per finding) |
+| Before/after can't be self-reported | `cbom-after.json` is produced by re-scanning the remediated tree, never by the model |
+| Tamper-evident audit trail | Every tool call is logged to `agent-trace.jsonl`; all artifacts are hashed into an ML-DSA-65 signed proof bundle |
+| A model failure still yields an audit | If the model stops early, errors or runs out of steps, the runner finalizes and signs anyway |
+
+### Components
 - **Versioned Ciphertext Envelopes (`src/agility/envelopes.py`)**: Decrypts legacy RSA-OAEP data at rest while encrypting all new writes with hybrid `X25519 + ML-KEM-768 + AES-256-GCM`, with built-in zero-downtime re-encryption.
-- **Isolated Docker Sandbox (`src/remediation/sandbox.py`)**: Executes Surgeon refactors and test suites inside ephemeral, `--network none`, `--read-only`, `--cap-drop ALL`, zero-credential containers to prevent prompt-injection or poisoned-test-hook escapes. Paths that escape the repo are rejected.
-- **Plan → Prove → Report Engine (`src/agents/plan_prove_report.py`)**:
-  - Generates `REMEDIATION-PLAN.md` sequenced by HNDL risk and NIST IR 8547 / EO 14412 deadlines.
-  - Produces an **ML-DSA-65 signed** `proof-bundle.json` + `proof-bundle.sig` and `coverage-ledger.json`.
-  - Exports `EXECUTIVE-REPORT.md` with Quantum Readiness Score (%) for CISOs and auditors.
-- **Live TLS Red-Teamer (`src/redteam/tls_probe.py`)**: Probes endpoints for hybrid `X25519MLKEM768`, classical-only fallback, and MTU fragmentation drops of the larger PQC ClientHello.
-- **MCP Server & 3-Agent Swarm (`src/mcp/pqc_mcp_server.py`, `src/agents/swarm.py`)**: Exposes all deterministic tools to Claude Desktop, Cursor, or autonomous Gemini loops.
+- **Audit session & tools (`src/agents/session.py`)**: the guarded tool surface shared by the swarm and the MCP server.
+- **Autonomous swarm (`src/agents/swarm.py`)**: manual Gemini function-calling loop with a step budget, retries and auto-finalize.
+- **Discovery (`src/cbom/`)**: polyglot scanner, coverage ledger, HNDL risk scoring (P0–P3), CycloneDX 1.7 CBOM.
+- **Live TLS Red-Teamer (`src/redteam/tls_probe.py`)**: hybrid `X25519MLKEM768`, classical fallback, MTU fragmentation drops, origin gaps behind CDNs/load balancers.
+- **Isolated sandbox (`src/remediation/sandbox.py`)**: Docker (`--network none`, `--read-only`, `--cap-drop ALL`), works Docker-out-of-Docker by streaming the repo over stdin; clearly-labelled process fallback.
+- **MCP server (`src/mcp/pqc_mcp_server.py`)**: the same tools for Claude Desktop, Cursor or any MCP client.
+
+## Run an agentic audit at a customer site
+
+Run from a machine inside the customer's network so internal endpoints are reachable. You need: read access to
+the repo, the list of in-scope hosts, a Gemini API key (or Vertex AI), and ideally access to a Docker daemon.
+
+```bash
+export GEMINI_API_KEY="your-api-key"
+mkdir -p audit-out keys
+
+docker run --rm \
+  -e GEMINI_API_KEY \
+  -v /path/to/target-repo:/scan:ro \
+  -v "$PWD/audit-out":/out \
+  -v "$PWD/keys":/keys \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  --group-add "$(stat -c %g /var/run/docker.sock)" \
+  ghcr.io/sundi133/pqc-security-suite:latest \
+  python -m src.agents.swarm --repo /scan --out /out/pack \
+    --host api.customer.com --host auth.customer.com \
+    --origin api.customer.com=10.20.0.15:443 \
+    --signing-key /keys/prover.key
+```
+
+On **macOS Docker Desktop** replace `--group-add …` with `--user root` (the socket there is root-only).
+Without the socket mount, fixes are verified with process isolation, which is labelled as weaker in the report.
+
+Or without Docker, from a checkout with Python 3.12, liboqs 0.16 and OpenSSL 3.5:
+
+```bash
+export GEMINI_API_KEY="your-api-key"
+python -m src.agents.swarm --repo /path/to/target-repo --host api.yourdomain.com
+```
+
+| Flag | Purpose |
+|---|---|
+| `--host H` (repeatable) | Endpoints the Red-Teamer may probe. Nothing else is reachable. |
+| `--origin H=ADDR[:PORT]` | Origin behind a CDN/LB for host `H`, to detect `ORIGIN_GAP` |
+| `--test-cmd CMD` | Command that verifies fixes (auto-detected: pytest, `go test`, Maven, Gradle, npm) |
+| `--sandbox-image IMG` | Image with the repo's toolchain (e.g. `golang:1.24`, `maven:3-eclipse-temurin-24`) for non-Python repos |
+| `--allow-untested-fixes` | Accept re-scan-verified fixes when no tests can run (marked "NOT RUN" in the report) |
+| `--aws-region R` / `--k8s-namespace N` | Add AWS KMS keys / Kubernetes TLS secrets to the CBOM (uses ambient credentials / in-cluster config) |
+| `--signing-key PATH` | Persistent ML-DSA prover key (created on first use, `PATH.pub` is the public key to give auditors) |
+| `--model M`, `--max-steps N` | Gemini model and turn budget |
+
+Hand the customer `audit-out/pack/audit-pack.zip`, plus `remediation.patch` to apply on a branch:
+
+```bash
+git -C /path/to/target-repo apply /path/to/audit-out/pack/remediation.patch
+```
+
+Anyone can verify the pack; pin your public key to prove it came from you:
+
+```bash
+python -m src.agents.verify audit-out/pack/audit-pack.zip --pubkey keys/prover.key.pub
+```
+
+**Data handling:** source excerpts the agent reads are sent to the model provider. Where that is not allowed, use
+Vertex AI in the customer's own GCP project (`GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`,
+`GOOGLE_CLOUD_LOCATION`) or drive the tools from an approved MCP client.
 
 ## Image layout
 
@@ -58,7 +150,7 @@ export PQC_SANDBOX_IMAGE=ghcr.io/sundi133/pqc-security-suite:latest
 
 ## Testing
 
-**1. Unit + integration tests (32 tests)**: crypto engine, envelopes, CBOM, HNDL scoring, TLS prober (mocked and against a live local hybrid-TLS server), sandbox guardrails, MCP tools:
+**1. Unit + integration tests**: crypto engine, envelopes, polyglot discovery, HNDL scoring, TLS prober (mocked and against a live local hybrid-TLS server), every agent guardrail, the full Cartographer → Reporter pipeline, the Gemini function-calling loop, signing/verification and the MCP server:
 
 ```bash
 docker compose up --build --abort-on-container-exit
@@ -90,23 +182,16 @@ Verdicts: `PQC_HYBRID_READY`, `CLASSICAL_ONLY_FALLBACK`, `MTU_FRAGMENTATION_DROP
 docker compose run --rm -v /path/to/your/repo:/scan:ro cbom /scan
 ```
 
-**6. Run the MCP server** (stdio) for Claude Desktop / Cursor:
-
-```bash
-docker compose run --rm -i mcp
-```
-
-Claude Desktop config:
+**6. Run the MCP server** (stdio) for Claude Desktop / Cursor; the client's model becomes the agent and calls
+`start_audit` → `discover` → … → `finalize` with the same guardrails:
 
 ```json
-{ "mcpServers": { "pqc": { "command": "docker", "args": ["run", "--rm", "-i", "pqc-security-suite:latest", "python", "-m", "src.mcp.pqc_mcp_server"] } } }
+{ "mcpServers": { "pqc": { "command": "docker", "args": ["run", "--rm", "-i",
+  "-v", "/path/to/repos:/repos:ro", "-v", "/path/to/audits:/audits",
+  "ghcr.io/sundi133/pqc-security-suite:latest", "python", "-m", "src.mcp.pqc_mcp_server"] } } }
 ```
 
-**7. Gemini swarm** (needs an API key):
-
-```bash
-docker compose run --rm -e GEMINI_API_KEY -v /path/to/repo:/scan:ro pqc-suite python -m src.agents.swarm --repo /scan --host example.com
-```
+**7. Agentic audit**: see [Run an agentic audit at a customer site](#run-an-agentic-audit-at-a-customer-site).
 
 ## Configuration
 

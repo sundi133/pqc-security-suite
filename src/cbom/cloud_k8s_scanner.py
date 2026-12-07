@@ -44,7 +44,10 @@ def scan_aws_kms(region: str = "us-east-1") -> list[CryptoFinding]:
 
 def scan_k8s_mtls_secrets(namespace: str = "default") -> list[CryptoFinding]:
     from kubernetes import client, config
-    config.load_kube_config()
+    try:
+        config.load_incluster_config()  # running as a Pod / Job inside the cluster
+    except config.ConfigException:
+        config.load_kube_config()
     v1 = client.CoreV1Api()
     findings: list[CryptoFinding] = []
     for secret in v1.list_namespaced_secret(namespace).items:

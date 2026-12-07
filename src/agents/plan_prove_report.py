@@ -6,42 +6,9 @@ from src.agility.engine import CryptoAgileEngine
 
 
 def generate_remediation_plan(cbom_before: dict, endpoint_results: list[dict] | None = None) -> str:
-    components = cbom_before.get("components", [])
-    p0_items, p1_items, p2_items = [], [], []
+    from src.agents.artifacts import render_plan
 
-    for c in components:
-        props = {p["name"]: p["value"] for p in c.get("properties", [])}
-        prio = props.get("pqc:hndl-priority", "P2-MEDIUM")
-        entry = f"- **{c['name']}** (`{props.get('pqc:location')}`) — {props.get('pqc:remediation')}"
-        if prio == "P0-CRITICAL":
-            p0_items.append(entry)
-        elif prio == "P1-HIGH":
-            p1_items.append(entry)
-        elif prio != "SAFE":
-            p2_items.append(entry)
-
-    lines = [
-        "# PQC Migration & Remediation Plan",
-        f"Generated: {datetime.now(timezone.utc).isoformat()}",
-        "",
-        "## Regulatory Anchors",
-        "- **NIST IR 8547:** Deprecates classical RSA/ECC/DH after 2030; disallows after 2035.",
-        "- **EO 14412 / OMB M-26-15:** Key establishment (ML-KEM) by Dec 31, 2030; Signatures (ML-DSA) by Dec 31, 2031.",
-        "",
-        "## Phase 1: P0-CRITICAL (Immediate HNDL Exposure — Key Establishment & External)",
-        *(p0_items or ["- None detected."]),
-        "",
-        "## Phase 2: P1-HIGH (Internal mTLS, KMS & Data-at-Rest Envelopes)",
-        *(p1_items or ["- None detected."]),
-        "",
-        "## Phase 3: P2-MEDIUM (Long-Tail Signing & Cleanup)",
-        *(p2_items or ["- None detected."]),
-    ]
-    if endpoint_results:
-        lines.extend(["", "## Live Endpoint Red-Team Findings"])
-        for ep in endpoint_results:
-            lines.append(f"- **{ep['target']}**: `{ep['verdict']}` — {ep['remediation']}")
-    return "\n".join(lines) + "\n"
+    return render_plan(cbom_before, endpoint_results or [], [], [], None)
 
 
 def generate_signed_proof_bundle(

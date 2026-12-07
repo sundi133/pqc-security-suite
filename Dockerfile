@@ -58,8 +58,10 @@ FROM python:${PYTHON_VERSION}-slim AS runtime
 
 # openssl >= 3.5 (Debian 13 "trixie") speaks X25519MLKEM768 natively; it is used by
 # the red-team TLS prober and scripts/test_tls_interop.sh. iproute2 is for MTU tests.
+# docker-cli lets the Surgeon start network-isolated sandbox containers when the host's
+# Docker socket is mounted (Docker-out-of-Docker); git validates the remediation patch.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssl iproute2 ca-certificates \
+    && apt-get install -y --no-install-recommends openssl iproute2 ca-certificates docker-cli git \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=liboqs-builder /opt/oqs /opt/oqs

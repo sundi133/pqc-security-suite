@@ -1,63 +1,95 @@
+"""MCP server: the same guarded audit tools the autonomous swarm uses, for Claude Desktop, Cursor, etc.
+
+Flow for the MCP client (the client's model is the agent):
+  start_audit -> discover -> list_findings -> probe_endpoint -> write_plan
+  -> read_file / search_repo -> propose_fix (repeat) -> finalize
+
+Every tool takes `output_dir` (the audit pack); all state lives there, so the server is stateless.
+"""
 import json
-from pathlib import Path
 
 try:  # mcp >= 2.0 (FastMCP was renamed to MCPServer)
     from mcp.server.mcpserver import MCPServer
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as MCPServer
 
-from src.cbom.ast_scanner import scan_directory_ast
-from src.cbom.risk_and_bom import build_cyclonedx_1_7_cbom
-from src.redteam.tls_probe import probe_endpoint_pqc
-from src.remediation.sandbox import run_isolated_surgeon_verification
-from src.agents.plan_prove_report import (
-    generate_remediation_plan,
-    generate_signed_proof_bundle,
-    generate_executive_report,
-)
+from src.agents.session import AuditSession, ToolError
+from src.agents.swarm import SYSTEM_PROMPT
 
-mcp = MCPServer("pqc-security-suite")
+mcp = MCPServer("pqc-security-suite", instructions=SYSTEM_PROMPT)
 
 
-@mcp.tool()
-def cartographer_scan_and_cbom(repo_path: str) -> str:
-    """AST-scan a repository and return a CycloneDX 1.7 CBOM with HNDL risk scores."""
-    findings = scan_directory_ast(repo_path)
-    return json.dumps(build_cyclonedx_1_7_cbom(findings), indent=2)
+def _call(output_dir: str, tool: str, **kwargs) -> str:
+    try:
+        result = AuditSession(output_dir).call(tool, kwargs)
+    except ToolError as exc:
+        result = {"error": str(exc)}
+    return json.dumps(result, indent=1, default=str)
 
 
 @mcp.tool()
-def redteamer_probe_endpoint(host: str, port: int = 443) -> str:
-    """Actively probe a live TLS endpoint for hybrid X25519MLKEM768, classical fallback, and MTU drops."""
-    return json.dumps(probe_endpoint_pqc(host, port), indent=2)
+def start_audit(repo_path: str, output_dir: str, allowed_hosts: list[str] | None = None,
+                test_cmd: str | None = None, aws_regions: list[str] | None = None,
+                k8s_namespaces: list[str] | None = None) -> str:
+    """Create an audit session. allowed_hosts is the ONLY set of endpoints that may be probed.
+    test_cmd verifies fixes (auto-detected if omitted). The repo itself is never modified."""
+    try:
+        s = AuditSession.create(repo_path, output_dir, allowed_hosts=allowed_hosts, test_cmd=test_cmd,
+                                aws_regions=aws_regions, k8s_namespaces=k8s_namespaces)
+    except ToolError as exc:
+        return json.dumps({"error": str(exc)})
+    return json.dumps({"output_dir": str(s.out), "run_id": s.state["run_id"], "test_cmd": s.state["test_cmd"],
+                       "allowed_hosts": s.state["allowed_hosts"], "next": "call discover"})
 
 
 @mcp.tool()
-def planner_generate_plan(cbom_json: str) -> str:
-    """Generate a prioritized REMEDIATION-PLAN.md mapped to NIST IR 8547 and EO 14412."""
-    return generate_remediation_plan(json.loads(cbom_json))
+def discover(output_dir: str) -> str:
+    """CARTOGRAPHER: scan code/configs/certs (+ requested KMS/K8s) and write cbom-before.json + coverage-ledger.json."""
+    return _call(output_dir, "discover")
 
 
 @mcp.tool()
-def surgeon_verify_in_sandbox(repo_dir: str, rel_filepath: str, new_content: str, test_cmd: str = "pytest -q") -> str:
-    """
-    Safely test a refactored file inside an isolated, network-disabled Docker sandbox.
-    Returns only the verified unified diff if all tests pass.
-    """
-    res = run_isolated_surgeon_verification(repo_dir, rel_filepath, new_content, test_cmd=test_cmd)
-    return json.dumps(res, indent=2)
+def list_findings(output_dir: str, priority: str = "", status: str = "", offset: int = 0, limit: int = 25) -> str:
+    """Page through findings by HNDL risk. priority: P0-CRITICAL|P1-HIGH|P2-MEDIUM|P3-LOW; status: open|fixed|gave_up."""
+    return _call(output_dir, "list_findings", priority=priority, status=status, offset=offset, limit=limit)
 
 
 @mcp.tool()
-def prover_and_reporter_export(cbom_before_json: str, cbom_after_json: str, diffs_json: str, output_dir: str = "audit-pack") -> str:
-    """Sign the proof bundle with ML-DSA-65 and generate EXECUTIVE-REPORT.md."""
-    cb_b = json.loads(cbom_before_json)
-    cb_a = json.loads(cbom_after_json)
-    diffs = json.loads(diffs_json)
-    proof = generate_signed_proof_bundle(cb_b, cb_a, diffs, {"scope": "code_ast"}, output_dir=output_dir)
-    report = generate_executive_report(cb_b, cb_a, proof)
-    Path(output_dir, "EXECUTIVE-REPORT.md").write_text(report, encoding="utf-8")
-    return json.dumps({"proof": proof, "executive_report": report}, indent=2)
+def read_file(output_dir: str, path: str, start_line: int = 1, end_line: int = 200) -> str:
+    """Read a repository file (current state including accepted fixes)."""
+    return _call(output_dir, "read_file", path=path, start_line=start_line, end_line=end_line)
+
+
+@mcp.tool()
+def search_repo(output_dir: str, pattern: str, path_glob: str = "") -> str:
+    """Regex search across the repository (max 50 matches)."""
+    return _call(output_dir, "search_repo", pattern=pattern, path_glob=path_glob)
+
+
+@mcp.tool()
+def probe_endpoint(output_dir: str, host: str, port: int = 443, origin: str = "") -> str:
+    """RED-TEAMER: probe an in-scope endpoint for X25519MLKEM768, MTU drops and origin gaps; logs transcripts."""
+    return _call(output_dir, "probe_endpoint", host=host, port=port, origin=origin)
+
+
+@mcp.tool()
+def write_plan(output_dir: str, analyst_notes: str = "") -> str:
+    """PLANNER: write REMEDIATION-PLAN.md (P0-P3 by HNDL / NIST IR 8547) with your analyst notes."""
+    return _call(output_dir, "write_plan", analyst_notes=analyst_notes)
+
+
+@mcp.tool()
+def propose_fix(output_dir: str, finding_id: str, file_path: str, new_content: str, rationale: str) -> str:
+    """SURGEON: submit the full new content of the file containing finding_id. Verified by sandboxed tests
+    plus a re-scan; applied only if both pass, otherwise rolled back with reasons."""
+    return _call(output_dir, "propose_fix", finding_id=finding_id, file_path=file_path,
+                 new_content=new_content, rationale=rationale)
+
+
+@mcp.tool()
+def finalize(output_dir: str, executive_summary: str = "") -> str:
+    """PROVER + REPORTER: re-scan (cbom-after), ML-DSA-sign the proof bundle, write EXECUTIVE-REPORT.md + audit-pack.zip."""
+    return _call(output_dir, "finalize", executive_summary=executive_summary)
 
 
 if __name__ == "__main__":

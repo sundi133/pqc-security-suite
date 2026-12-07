@@ -9,6 +9,8 @@ VULNERABLE_CALLS = {
     "ECDSA": ("ECDSA", "signature", 0),
 }
 
+_MODULE_FAMILY = {"rsa": "RSA", "ec": "ECC", "dsa": "DSA", "dh": "DH"}
+
 VULNERABLE_JWT_ALGS = {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256"}
 
 
@@ -22,6 +24,8 @@ class CryptoFinding:
     exposure: str = "internal"
     data_ttl_years: int = 5
     remediation_hint: str = ""
+    detector: str = "python-ast"
+    evidence: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -41,6 +45,10 @@ class _CryptoASTVisitor(ast.NodeVisitor):
 
         if func_name in VULNERABLE_CALLS:
             alg, prim, q_level = VULNERABLE_CALLS[func_name]
+            # rsa.generate_private_key(...) vs ec.generate_private_key(...): name the family precisely.
+            if func_name == "generate_private_key" and isinstance(node.func, ast.Attribute):
+                owner = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+                alg = _MODULE_FAMILY.get(owner, alg)
             self.findings.append(
                 CryptoFinding(
                     source="code",
@@ -72,14 +80,18 @@ class _CryptoASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def scan_python_source(source: str, location: str) -> list[CryptoFinding]:
+    """AST-scan one Python source string. Raises SyntaxError on unparsable code."""
+    visitor = _CryptoASTVisitor(location)
+    visitor.visit(ast.parse(source))
+    return visitor.findings
+
+
 def scan_directory_ast(root_dir: str) -> list[CryptoFinding]:
     findings = []
     for path in Path(root_dir).rglob("*.py"):
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            visitor = _CryptoASTVisitor(str(path))
-            visitor.visit(tree)
-            findings.extend(visitor.findings)
-        except SyntaxError:
+            findings.extend(scan_python_source(path.read_text(encoding="utf-8"), str(path)))
+        except (SyntaxError, UnicodeDecodeError, ValueError):
             continue
     return findings
