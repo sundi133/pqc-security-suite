@@ -22,8 +22,9 @@ Autonomous Post-Quantum Cryptography (PQC) security suite: AST/KMS/K8s CycloneDX
 ```
 
 An LLM drives the investigation and writes the fixes: **Gemini** (default), **Claude** (`--provider claude`),
-**open-weight models via OpenRouter** (`--provider openrouter`), or any MCP client such as Claude Desktop / Cursor. **Every action goes through `AuditSession`, which enforces the guardrails in code, not in
-the prompt:**
+**open-weight models via OpenRouter** (`--provider openrouter`), or any MCP client such as Claude Desktop / Cursor.
+The model only decides *what* to do. **Every action goes through `AuditSession`, which enforces the guardrails in
+code, not in the prompt, so they are identical whichever model you pick:**
 
 | Guardrail | How it is enforced |
 |---|---|
@@ -52,11 +53,14 @@ Run from a machine inside the customer's network so internal endpoints are reach
 the repo, the list of in-scope hosts, an API key for one model provider, and ideally access to a Docker daemon.
 
 ```bash
-export GEMINI_API_KEY="your-api-key"
-mkdir -p audit-out keys
+# Pick ONE provider (see "Choosing the model provider" below)
+export PQC_PROVIDER=gemini    GEMINI_API_KEY="your-api-key"
+# export PQC_PROVIDER=claude     ANTHROPIC_API_KEY="your-api-key"
+# export PQC_PROVIDER=openrouter OPENROUTER_API_KEY="your-api-key" PQC_MODEL=z-ai/glm-5.3
 
+mkdir -p audit-out keys
 docker run --rm \
-  -e GEMINI_API_KEY \
+  -e PQC_PROVIDER -e PQC_MODEL -e GEMINI_API_KEY -e ANTHROPIC_API_KEY -e OPENROUTER_API_KEY \
   -v /path/to/target-repo:/scan:ro \
   -v "$PWD/audit-out":/out \
   -v "$PWD/keys":/keys \
@@ -69,8 +73,16 @@ docker run --rm \
     --signing-key /keys/prover.key
 ```
 
+`-e VAR` only forwards variables that are set, so passing all the key names is harmless.
 On **macOS Docker Desktop** replace `--group-add …` with `--user root` (the socket there is root-only).
 Without the socket mount, fixes are verified with process isolation, which is labelled as weaker in the report.
+
+The same run through Compose (builds the image locally; `TARGET_REPO` is mounted read-only at `/scan`):
+
+```bash
+TARGET_REPO=/path/to/target-repo docker compose run --rm audit \
+  --repo /scan --out /out/pack --host api.customer.com
+```
 
 ### Choosing the model provider
 
@@ -80,22 +92,21 @@ Without the socket mount, fixes are verified with process isolation, which is la
 | `claude` | `ANTHROPIC_API_KEY` (or an `ant auth login` profile) | `claude-opus-5-5` | Adaptive thinking, `--effort high` by default, streamed tool inputs, prompt caching, server-side refusal fallbacks (`--no-claude-fallbacks` to disable) |
 | `openrouter` | `OPENROUTER_API_KEY` | `z-ai/glm-5.3` | Any tool-capable open model (`--model qwen/qwen3-coder`, `deepseek/…`, `moonshotai/…`). Routes only to providers that support tools and do not retain prompts, unless you pass `--openrouter-allow-data-collection` |
 
-```bash
-docker run --rm -e ANTHROPIC_API_KEY ... ghcr.io/sundi133/pqc-security-suite:latest \
-  python -m src.agents.swarm --provider claude --repo /scan --out /out/pack --host api.customer.com
+`--provider` / `--model` override `PQC_PROVIDER` / `PQC_MODEL`. The provider and model actually used are
+recorded in the signed proof bundle, so a reviewer can see which model produced the fixes.
 
-docker run --rm -e OPENROUTER_API_KEY ... ghcr.io/sundi133/pqc-security-suite:latest \
-  python -m src.agents.swarm --provider openrouter --model z-ai/glm-5.3 --repo /scan --out /out/pack
-```
-
-`PQC_PROVIDER` / `PQC_MODEL` set the same defaults via the environment (used by `docker compose run audit`).
-The provider and model are recorded in the signed proof bundle.
+Which one to pick:
+- **Claude** for the hardest repos (large, multi-language, many findings): the strongest at long multi-step
+  fix-and-retry work. Raise `--effort` to `xhigh` / `max` for more thorough runs, lower it for speed and cost.
+- **Gemini** when the customer requires data to stay in their GCP project (Vertex AI), or for fast, cheap runs.
+- **OpenRouter** when the customer wants open-weight models, or a specific model family. Tool-calling quality
+  varies between open models; the guardrails still reject any fix that does not pass tests and re-scan.
 
 Or without Docker, from a checkout with Python 3.12, liboqs 0.16 and OpenSSL 3.5:
 
 ```bash
-export GEMINI_API_KEY="your-api-key"
-python -m src.agents.swarm --repo /path/to/target-repo --host api.yourdomain.com
+export ANTHROPIC_API_KEY="your-api-key"
+python -m src.agents.swarm --provider claude --repo /path/to/target-repo --host api.yourdomain.com
 ```
 
 | Flag | Purpose |
@@ -122,6 +133,17 @@ Anyone can verify the pack; pin your public key to prove it came from you:
 ```bash
 python -m src.agents.verify audit-out/pack/audit-pack.zip --pubkey keys/prover.key.pub
 ```
+
+### Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `error: Set …_API_KEY` and exit code 2 | The chosen provider has no credentials in the container: export the key and pass it with `-e` |
+| `permission denied … docker.sock` | Linux: add `--group-add "$(stat -c %g /var/run/docker.sock)"`; macOS: `--user root` |
+| Report says isolation `process` | The Docker socket was not mounted or not reachable; fixes were still tested, but without a container boundary |
+| Every fix rejected with test failures on a non-Python repo | Pass `--sandbox-image` with the repo's toolchain, and `--test-cmd` if auto-detection picked the wrong command |
+| OpenRouter: no endpoints found for the model | No provider of that model supports tools with data collection denied: pick another model or pass `--openrouter-allow-data-collection` if the customer allows it |
+| Agent stopped early (step budget, API error, refusal) | The runner still finalizes and signs the pack; the reason is in `EXECUTIVE-REPORT.md`. Re-run with a larger `--max-steps` or another provider |
 
 **Data handling:** source excerpts the agent reads are sent to the model provider you choose. Where that is not
 allowed, use Vertex AI in the customer's own GCP project (`GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`,
@@ -198,7 +220,8 @@ docker compose run --rm tls-interop
 docker compose run --rm redteam cloudflare.com
 ```
 
-Verdicts: `PQC_HYBRID_READY`, `CLASSICAL_ONLY_FALLBACK`, `MTU_FRAGMENTATION_DROP`, `TLS13_UNSUPPORTED_OR_UNREACHABLE`.
+Verdicts: `PQC_HYBRID_READY`, `CLASSICAL_ONLY_FALLBACK`, `MTU_FRAGMENTATION_DROP`, `ORIGIN_GAP` (with `--origin`),
+`TLS13_UNSUPPORTED_OR_UNREACHABLE`.
 
 **5. Generate a CBOM for one of your repos:**
 
@@ -221,5 +244,7 @@ docker compose run --rm -v /path/to/your/repo:/scan:ro cbom /scan
 
 - `config/policy.yaml` selects the algorithms (e.g. switch to `ML-KEM-1024` / `ML-DSA-87`). The test suite exercises both parameter sets.
 - `PQC_SANDBOX_IMAGE` overrides the image the Surgeon sandbox uses (default `pqc-security-suite:latest`, the tag `docker compose` builds).
+- `PQC_PROVIDER`, `PQC_MODEL` set the default model provider and model for `python -m src.agents.swarm`.
+- `PQC_SIGNING_KEY` sets the default `--signing-key` path.
 
 CI (`.github/workflows/docker.yml`) builds and tests on both `linux/amd64` and `linux/arm64` on every push, every PR, and once a week to catch upstream breakage.
