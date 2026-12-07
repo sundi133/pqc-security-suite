@@ -10,7 +10,7 @@ import pytest
 from src.agents import swarm
 from src.agents.artifacts import verify_audit_pack
 from src.agents.session import AuditSession
-from src.agents.swarm import GeminiAgent, ScriptedAgent, run_audit
+from src.agents.swarm import ClaudeAgent, GeminiAgent, OpenRouterAgent, ScriptedAgent, run_audit
 from src.agents.tooling import session_tools
 from src.cbom.ast_scanner import CryptoFinding
 from src.cbom.repo_scanner import scan_repository
@@ -374,11 +374,221 @@ def test_gemini_tool_declarations_build_from_session_tools(customer_repo, tmp_pa
     assert set(decl.parameters.required) == {"finding_id", "file_path", "new_content", "rationale"}
 
 
-def test_cli_requires_credentials(monkeypatch, capsys, customer_repo):
-    for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"):
+_CRED_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "ANTHROPIC_API_KEY",
+              "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "OPENROUTER_API_KEY",
+              "PQC_PROVIDER", "PQC_MODEL")
+
+
+@pytest.mark.parametrize("provider, expected", [(None, "GEMINI_API_KEY"), ("claude", "ANTHROPIC_API_KEY"),
+                                                ("openrouter", "OPENROUTER_API_KEY")])
+def test_cli_requires_credentials(monkeypatch, capsys, customer_repo, tmp_path, provider, expected):
+    for var in _CRED_VARS:
         monkeypatch.delenv(var, raising=False)
-    assert swarm.main(["--repo", str(customer_repo)]) == 2
-    assert "GEMINI_API_KEY" in capsys.readouterr().err
+    monkeypatch.setenv("HOME", str(tmp_path))  # no ~/.config/anthropic profile
+    argv = ["--repo", str(customer_repo)] + (["--provider", provider] if provider else [])
+    assert swarm.main(argv) == 2
+    assert expected in capsys.readouterr().err
+
+
+def test_build_agent_selects_provider_and_default_model():
+    assert isinstance(swarm.build_agent("gemini", None, 5), GeminiAgent)
+    claude = swarm.build_agent("claude", None, 5, effort="max", claude_fallbacks=False)
+    assert isinstance(claude, ClaudeAgent) and claude.model == "claude-opus-5-5"
+    assert claude.effort == "max" and claude.fallbacks is False
+    orr = swarm.build_agent("openrouter", "qwen/qwen3-coder", 5, openrouter_allow_data_collection=True)
+    assert isinstance(orr, OpenRouterAgent) and orr.model == "qwen/qwen3-coder"
+    assert orr.provider_prefs == {"require_parameters": True, "data_collection": "allow"}
+    assert OpenRouterAgent().provider_prefs["data_collection"] == "deny"
+
+
+def test_tool_arguments_validated_before_running():
+    from src.agents.providers import tool_specs, validate_args
+
+    def probe_endpoint(host: str, port: int = 443) -> dict:
+        """Probe."""
+    (spec,) = tool_specs([probe_endpoint])
+    assert spec["parameters"]["required"] == ["host"] and spec["parameters"]["additionalProperties"] is False
+    assert validate_args(spec, {"host": "a", "port": 8443.0}) == ({"host": "a", "port": 8443}, None)
+    assert "missing" in validate_args(spec, {})[1]
+    assert "unknown" in validate_args(spec, {"host": "a", "evil": 1})[1]
+    assert "must be a string" in validate_args(spec, {"host": 7})[1]
+    assert "JSON object" in validate_args(spec, "host=a")[1]
+
+
+# --------------------------------------------------------------------------- Claude loop (real SDK types, fake transport)
+def _claude_msg(content, stop_reason="tool_use", **extra):
+    from anthropic.types.beta import BetaMessage
+
+    blocks = []
+    for i, c in enumerate(content):
+        if isinstance(c, str):
+            blocks.append({"type": "text", "text": c})
+        else:
+            name, args = c
+            blocks.append({"type": "tool_use", "id": f"toolu_{len(blocks)}_{name}_{i}", "name": name, "input": args})
+    return BetaMessage.model_validate({"id": "msg_x", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+                                       "content": blocks, "stop_reason": stop_reason,
+                                       "usage": {"input_tokens": 1, "output_tokens": 1}, **extra})
+
+
+class _FakeClaude:
+    """client.beta.messages.stream(...) -> context manager whose get_final_message() replays a script."""
+
+    def __init__(self, script):
+        self.script, self.calls = iter(script), []
+        self.beta = self
+        self.messages = self
+
+    def stream(self, messages, **params):
+        self.calls.append((list(messages), params))
+        item = next(self.script)
+
+        class _Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def get_final_message(self):
+                if isinstance(item, Exception):
+                    raise item
+                return item
+        return _Stream()
+
+
+def test_claude_agent_tool_use_loop(customer_repo, tmp_path, fake_probe):
+    script = [
+        _claude_msg(["Starting discovery.", ("discover", {}), ("list_findings", {"priority": "P0-CRITICAL"})]),
+        _claude_msg([("probe_endpoint", {"host": 12345})]),                    # invalid type -> is_error
+        _claude_msg([("propose_fix", {"finding_id": "crypto-001", "file_path": "app/crypto.py",
+                                      "new_content": "def make_k"})], stop_reason="max_tokens"),
+        ValueError("Unable to parse tool parameter JSON from model"),        # re-issued, no tool_result
+        _claude_msg(["All done."], stop_reason="end_turn"),                   # -> nudge
+        _claude_msg([("finalize", {"executive_summary": "Claude finished after a nudge."})]),
+    ]
+    client = _FakeClaude(script)
+    out = tmp_path / "audit"
+    agent = ClaudeAgent(client=client, max_steps=10)
+    res = run_audit(str(customer_repo), str(out), ["api.example.test"], agent=agent, use_docker=False)
+
+    assert res["finalize"] is None, "agent finalized itself"
+    assert res["agent"]["tool_calls"] == 5 and fake_probe == []
+
+    _, params = client.calls[0]
+    assert params["model"] == "claude-opus-5-5"
+    assert params["output_config"] == {"effort": "high"} and params["cache_control"] == {"type": "ephemeral"}
+    assert params["betas"] == [ClaudeAgent.FALLBACK_BETA] and params["fallbacks"] == "default"
+    assert "thinking" not in params and "tool_choice" not in params and "temperature" not in params
+    assert {t["name"] for t in params["tools"]} == set(AuditSession.TOOLS)
+    assert all(t["eager_input_streaming"] is True for t in params["tools"])
+    pf = next(t for t in params["tools"] if t["name"] == "propose_fix")
+    assert set(pf["input_schema"]["required"]) == {"finding_id", "file_path", "new_content", "rationale"}
+
+    # Turn 2: both tool results come back in ONE user message, ids matched, assistant content appended verbatim.
+    msgs, _ = client.calls[1]
+    assert msgs[1]["content"] is script[0].content
+    results = msgs[2]["content"]
+    assert [r["tool_use_id"] for r in results] == [b.id for b in script[0].content if b.type == "tool_use"]
+    assert "crypto assets" in json.loads(results[0]["content"])["summary"] and results[0]["is_error"] is False
+
+    bad = client.calls[2][0][-1]["content"][0]
+    assert bad["is_error"] is True and "must be a string" in bad["content"]
+
+    truncated = client.calls[3][0][-1]["content"][0]
+    assert truncated["is_error"] is True and "NOT executed" in truncated["content"]
+    assert client.calls[4][0] == client.calls[3][0], "unparseable stream re-issues the identical request"
+    assert not (out / "patches").exists() or not any((out / "patches").iterdir())
+
+    assert "not finalized" in client.calls[5][0][-1]["content"]
+    assert "Claude finished after a nudge." in (out / "EXECUTIVE-REPORT.md").read_text()
+    agent_meta = json.loads((out / "proof-bundle.json").read_text())["agent"]
+    assert agent_meta["provider"] == "claude" and agent_meta["model"] == "claude-opus-5-5"
+    assert agent_meta["tool_calls"] == 3, "only discover, list_findings and finalize reached the session"
+
+
+def test_claude_refusal_stops_and_runner_finalizes(customer_repo, tmp_path, fake_probe):
+    client = _FakeClaude([_claude_msg([], stop_reason="refusal", stop_details={"type": "refusal", "category": "cyber"})])
+    out = tmp_path / "audit"
+    res = run_audit(str(customer_repo), str(out), [], agent=ClaudeAgent(client=client, fallbacks=False),
+                    use_docker=False)
+    assert "betas" not in client.calls[0][1] and "fallbacks" not in client.calls[0][1]
+    assert res["agent"]["stopped"].startswith("refusal")
+    assert res["finalize"]["status"] == "finalized"
+    assert "Agent stopped: refusal" in (out / "EXECUTIVE-REPORT.md").read_text()
+
+
+def test_claude_fallbacks_only_for_supported_models():
+    specs = []
+    assert "fallbacks" not in ClaudeAgent(model="claude-haiku-5-5")._params("s", specs)
+    assert ClaudeAgent(model="claude-sonnet-5-5")._params("s", specs)["fallbacks"] == "default"
+
+
+# --------------------------------------------------------------------------- OpenRouter loop (real SDK types, fake transport)
+def _or_completion(calls=None, content=None, finish="tool_calls"):
+    from openai.types.chat import ChatCompletion
+
+    msg = {"role": "assistant", "content": content}
+    if calls:
+        msg["tool_calls"] = [{"id": f"call_{i}", "type": "function",
+                              "function": {"name": n, "arguments": a if isinstance(a, str) else json.dumps(a)}}
+                             for i, (n, a) in enumerate(calls)]
+    return ChatCompletion.model_validate({"id": "gen-1", "object": "chat.completion", "created": 0,
+                                          "model": "z-ai/glm-5.3",
+                                          "choices": [{"index": 0, "message": msg, "finish_reason": finish}]})
+
+
+def test_openrouter_agent_tool_calling_loop(customer_repo, tmp_path, fake_probe):
+    script = iter([
+        _or_completion([("discover", {}), ("probe_endpoint", '{"host": "api.example.test"')]),  # 2nd: bad JSON
+        _or_completion([("probe_endpoint", {"host": "api.example.test"})]),
+        _or_completion(content="Done.", finish="stop"),
+        _or_completion([("finalize", {"executive_summary": "Open model finished."})]),
+    ])
+    seen = []
+
+    class _Completions:
+        def create(self, **kw):
+            seen.append({**kw, "messages": list(kw["messages"])})
+            return next(script)
+
+    class _Client:
+        chat = type("Chat", (), {"completions": _Completions()})()
+
+    out = tmp_path / "audit"
+    res = run_audit(str(customer_repo), str(out), ["api.example.test"],
+                    agent=OpenRouterAgent(client=_Client(), max_steps=10), use_docker=False)
+
+    assert res["finalize"] is None and fake_probe == ["api.example.test"]
+    first = seen[0]
+    assert first["model"] == "z-ai/glm-5.3" and first["tool_choice"] == "auto"
+    assert first["extra_body"] == {"provider": {"require_parameters": True, "data_collection": "deny"}}
+    assert first["messages"][0]["role"] == "system"
+    assert {t["function"]["name"] for t in first["tools"]} == set(AuditSession.TOOLS)
+
+    msgs = seen[1]["messages"]
+    assert [m["tool_call_id"] for m in msgs[-2:]] == ["call_0", "call_1"]
+    assert msgs[-3]["role"] == "assistant" and len(msgs[-3]["tool_calls"]) == 2
+    assert "crypto assets" in json.loads(msgs[-2]["content"])["summary"]
+    assert json.loads(msgs[-1]["content"])["error"] == "INVALID_JSON"
+    assert "not finalized" in seen[3]["messages"][-1]["content"]
+    assert json.loads((out / "proof-bundle.json").read_text())["agent"]["provider"] == "openrouter"
+
+
+def test_openrouter_truncated_tool_call_not_executed(customer_repo, tmp_path, fake_probe):
+    script = iter([_or_completion([("probe_endpoint", {"host": "api.example.test"})], finish="length"),
+                   _or_completion([("finalize", {})])])
+    seen = []
+
+    class _Completions:
+        def create(self, **kw):
+            seen.append(list(kw["messages"]))
+            return next(script)
+
+    client = type("C", (), {"chat": type("Chat", (), {"completions": _Completions()})()})()
+    run_audit(str(customer_repo), str(tmp_path / "audit"), ["api.example.test"],
+              agent=OpenRouterAgent(client=client), use_docker=False)
+    assert fake_probe == [] and "NOT executed" in seen[1][-1]["content"]
 
 
 # --------------------------------------------------------------------------- MCP

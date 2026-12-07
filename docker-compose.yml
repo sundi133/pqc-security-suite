@@ -49,8 +49,12 @@ services:
     entrypoint: ["python", "-m", "src.agents.swarm"]
     user: "0:0"
     environment:
+      - PQC_PROVIDER            # gemini (default) | claude | openrouter
+      - PQC_MODEL
       - GEMINI_API_KEY
       - GOOGLE_API_KEY
+      - ANTHROPIC_API_KEY
+      - OPENROUTER_API_KEY
       - PQC_SIGNING_KEY=/keys/prover.key
     volumes:
       - ${TARGET_REPO:-./}:/scan:ro

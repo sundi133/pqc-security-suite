@@ -1,7 +1,13 @@
 """Autonomous PQC swarm: Cartographer → Red-Teamer → Planner → Surgeon → Prover → Reporter.
 
-    export GEMINI_API_KEY=...
+    export GEMINI_API_KEY=...                       # default provider
     python -m src.agents.swarm --repo /path/to/target-repo --host api.yourdomain.com
+
+    export ANTHROPIC_API_KEY=...                    # Claude (default model claude-opus-5-5)
+    python -m src.agents.swarm --provider claude --repo ... --host ...
+
+    export OPENROUTER_API_KEY=...                   # open-weight models via OpenRouter
+    python -m src.agents.swarm --provider openrouter --model z-ai/glm-5.3 --repo ... --host ...
 
 The LLM drives the investigation and writes the fixes; every action goes through
 AuditSession, which enforces scope, verification and signing. If the model stops early
@@ -13,11 +19,18 @@ import argparse
 import json
 import os
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from src.agents.providers import (  # noqa: F401 - re-exported for callers and tests
+    PROVIDERS,
+    ClaudeAgent,
+    GeminiAgent,
+    OpenRouterAgent,
+    ScriptedAgent,
+    credentials_problem,
+)
 from src.agents.session import AuditSession, ToolError
 from src.agents.tooling import session_tools
 
@@ -47,93 +60,13 @@ repository. You play six roles in order and you must keep going until the audit 
 Ground every statement in tool output. Never claim a fix that `propose_fix` did not accept."""
 
 
-class GeminiAgent:
-    """Manual function-calling loop for google-genai (no 10-call AFC cap, explicit step budget, retries)."""
-
-    def __init__(self, model: str = "gemini-2.5-flash", client=None, max_steps: int = 80, temperature: float = 0.1):
-        self.model, self.client, self.max_steps, self.temperature = model, client, max_steps, temperature
-
-    def _generate(self, client, contents, config):
-        from google.genai import errors
-
-        for attempt in range(5):
-            try:
-                return client.models.generate_content(model=self.model, contents=contents, config=config)
-            except errors.APIError as exc:
-                if getattr(exc, "code", None) in (429, 500, 502, 503, 504) and attempt < 4:
-                    time.sleep(2 ** (attempt + 1))
-                    continue
-                raise
-
-    def run(self, system: str, prompt: str, tools: list[Callable], is_done: Callable[[], bool],
-            log: Callable[[str], None] = lambda m: None) -> dict:
-        from google import genai
-        from google.genai import types
-
-        client = self.client or genai.Client()
-        by_name = {t.__name__: t for t in tools}
-        config = types.GenerateContentConfig(
-            system_instruction=system, tools=tools, temperature=self.temperature,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        )
-        contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
-        calls_made, nudged, final_text = 0, False, ""
-        for step in range(1, self.max_steps + 1):
-            resp = self._generate(client, contents, config)
-            if resp.candidates and resp.candidates[0].content:
-                contents.append(resp.candidates[0].content)
-            calls = resp.function_calls or []
-            if not calls:
-                final_text = resp.text or ""
-                if is_done() or nudged:
-                    break
-                nudged = True
-                contents.append(types.Content(role="user", parts=[types.Part.from_text(
-                    text="The audit is not finalized yet. Continue with the remaining roles and call `finalize`.")]))
-                continue
-            parts = []
-            for fc in calls:
-                calls_made += 1
-                args = dict(fc.args or {})
-                log(f"[step {step}] {fc.name}({', '.join(f'{k}=' + (repr(v)[:60]) for k, v in args.items())})")
-                fn = by_name.get(fc.name)
-                try:
-                    result = fn(**args) if fn else {"error": f"unknown tool {fc.name}"}
-                except TypeError as exc:
-                    result = {"error": f"bad arguments: {exc}"}
-                kwargs = {"name": fc.name, "response": {"result": result}}
-                if fc.id:
-                    kwargs["id"] = fc.id
-                parts.append(types.Part.from_function_response(**kwargs))
-            contents.append(types.Content(role="user", parts=parts))
-            if is_done():
-                final_text = "finalized"
-                break
-        return {"steps": step, "tool_calls": calls_made, "final_text": final_text}
-
-
-class ScriptedAgent:
-    """Deterministic agent for tests and dry runs: replays a list of (tool, args)."""
-
-    def __init__(self, script: list[tuple[str, dict]]):
-        self.script = script
-
-    def run(self, system, prompt, tools, is_done, log=lambda m: None) -> dict:
-        by_name = {t.__name__: t for t in tools}
-        results = []
-        for name, args in self.script:
-            results.append(by_name[name](**args))
-            log(f"{name} -> {str(results[-1])[:120]}")
-        return {"steps": len(self.script), "tool_calls": len(self.script), "final_text": "script done", "results": results}
-
-
 def run_audit(repo: str, out_dir: str, hosts: list[str] | None = None, origins: dict[str, str] | None = None,
               agent=None, model: str = "gemini-2.5-flash", max_steps: int = 80,
               log: Callable[[str], None] = lambda m: None, **session_kwargs) -> dict:
     agent = agent or GeminiAgent(model=model, max_steps=max_steps)
-    provider = "scripted" if isinstance(agent, ScriptedAgent) else "gemini"
     session = AuditSession.create(repo, out_dir, allowed_hosts=hosts, origins=origins,
-                                  agent={"provider": provider, "model": getattr(agent, "model", "n/a")},
+                                  agent={"provider": getattr(agent, "provider", type(agent).__name__),
+                                         "model": getattr(agent, "model", "n/a")},
                                   **session_kwargs)
     tools = session_tools(lambda: session)
     prompt = (f"Run a full Plan -> Prove -> Report PQC audit of repository '{session.repo.name}'. "
@@ -153,24 +86,30 @@ def run_audit(repo: str, out_dir: str, hosts: list[str] | None = None, origins: 
     result = None
     if not session.state["finalized"]:
         log("agent did not finalize; runner is finalizing the audit pack")
+        why = (f" Agent error: {outcome['error']}" if "error" in outcome else "") + \
+              (f" Agent stopped: {outcome['stopped']}." if outcome.get("stopped") else "")
         result = session.call("finalize", {"executive_summary":
-                              "Finalized by the runner (agent stopped before finalize)." +
-                              (f" Agent error: {outcome['error']}" if "error" in outcome else "")})
+                              "Finalized by the runner (agent stopped before finalize)." + why})
     return {"out_dir": str(Path(out_dir).resolve()), "agent": outcome, "finalize": result}
 
 
 def run_pqc_swarm(repo_path: str, target_host: str | None = None, model: str = "gemini-2.5-flash",
                   out_dir: str = "audit-pack") -> str:
-    """Backward-compatible entry point."""
-    _require_gemini_credentials()
+    """Backward-compatible entry point (Gemini)."""
+    problem = credentials_problem("gemini")
+    if problem:
+        raise RuntimeError(problem)
     res = run_audit(repo_path, out_dir, [target_host] if target_host else [], model=model)
     return json.dumps(res, indent=2, default=str)
 
 
-def _require_gemini_credentials() -> None:
-    if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-            or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true")):
-        raise RuntimeError("Set GEMINI_API_KEY (or GOOGLE_API_KEY, or GOOGLE_GENAI_USE_VERTEXAI=true for Vertex AI).")
+def build_agent(provider: str, model: str | None, max_steps: int, effort: str = "high",
+                claude_fallbacks: bool = True, openrouter_allow_data_collection: bool = False):
+    if provider == "claude":
+        return ClaudeAgent(model=model, max_steps=max_steps, effort=effort, fallbacks=claude_fallbacks)
+    if provider == "openrouter":
+        return OpenRouterAgent(model=model, max_steps=max_steps, allow_data_collection=openrouter_allow_data_collection)
+    return GeminiAgent(model=model, max_steps=max_steps)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -181,8 +120,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--origin", action="append", default=[], metavar="HOST=ORIGIN[:PORT]",
                     help="Origin behind a CDN/LB for an in-scope host, to detect ORIGIN_GAP (repeatable)")
     ap.add_argument("--out", default=None, help="Audit pack directory (default: ./audit-pack-<timestamp>)")
-    ap.add_argument("--model", default=os.environ.get("PQC_MODEL", "gemini-2.5-flash"))
+    ap.add_argument("--provider", choices=sorted(PROVIDERS), default=os.environ.get("PQC_PROVIDER") or "gemini",
+                    help="LLM driving the agent (default: gemini)")
+    ap.add_argument("--model", default=os.environ.get("PQC_MODEL") or None,
+                    help="Model id (defaults: gemini-2.5-flash, claude-opus-5-5, z-ai/glm-5.3 on OpenRouter)")
     ap.add_argument("--max-steps", type=int, default=80, help="LLM turn budget")
+    ap.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"],
+                    help="Claude effort level (default: high)")
+    ap.add_argument("--no-claude-fallbacks", action="store_true",
+                    help="Disable Claude server-side refusal fallbacks")
+    ap.add_argument("--openrouter-allow-data-collection", action="store_true",
+                    help="Allow OpenRouter to route to providers that may retain prompts (default: deny)")
     ap.add_argument("--test-cmd", default=None, help="Command that verifies fixes (default: auto-detect)")
     ap.add_argument("--sandbox-image", default=None, help="Image with the repo's toolchain for fix verification")
     ap.add_argument("--no-docker", action="store_true", help="Force process isolation (not a security boundary)")
@@ -194,10 +142,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--policy", default="config/policy.yaml")
     args = ap.parse_args(argv)
 
-    try:
-        _require_gemini_credentials()
-    except RuntimeError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    problem = credentials_problem(args.provider)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
         return 2
     origins = {}
     for o in args.origin:
@@ -209,7 +156,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         res = run_audit(
-            args.repo, out, args.host, origins, model=args.model, max_steps=args.max_steps,
+            args.repo, out, args.host, origins,
+            agent=build_agent(args.provider, args.model, args.max_steps, args.effort,
+                              not args.no_claude_fallbacks, args.openrouter_allow_data_collection),
             log=lambda m: print(m, file=sys.stderr, flush=True),
             test_cmd=args.test_cmd, sandbox_image=args.sandbox_image, use_docker=not args.no_docker,
             allow_untested_fixes=args.allow_untested_fixes, aws_regions=args.aws_region,

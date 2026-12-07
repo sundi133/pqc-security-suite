@@ -21,8 +21,8 @@ Autonomous Post-Quantum Cryptography (PQC) security suite: AST/KMS/K8s CycloneDX
 [Reporter]     ──► EXECUTIVE-REPORT.md + audit-pack.zip  (verify: python -m src.agents.verify)
 ```
 
-An LLM (Gemini by default, or any MCP client such as Claude Desktop / Cursor) drives the investigation and
-writes the fixes. **Every action goes through `AuditSession`, which enforces the guardrails in code, not in
+An LLM drives the investigation and writes the fixes: **Gemini** (default), **Claude** (`--provider claude`),
+**open-weight models via OpenRouter** (`--provider openrouter`), or any MCP client such as Claude Desktop / Cursor. **Every action goes through `AuditSession`, which enforces the guardrails in code, not in
 the prompt:**
 
 | Guardrail | How it is enforced |
@@ -38,7 +38,9 @@ the prompt:**
 ### Components
 - **Versioned Ciphertext Envelopes (`src/agility/envelopes.py`)**: Decrypts legacy RSA-OAEP data at rest while encrypting all new writes with hybrid `X25519 + ML-KEM-768 + AES-256-GCM`, with built-in zero-downtime re-encryption.
 - **Audit session & tools (`src/agents/session.py`)**: the guarded tool surface shared by the swarm and the MCP server.
-- **Autonomous swarm (`src/agents/swarm.py`)**: manual Gemini function-calling loop with a step budget, retries and auto-finalize.
+- **Autonomous swarm (`src/agents/swarm.py`)**: provider-agnostic runner with a step budget, retries and auto-finalize.
+- **LLM providers (`src/agents/providers.py`)**: Gemini, Claude and OpenRouter tool-calling loops. Tool arguments are
+  schema-validated before anything runs; a truncated or malformed tool call goes back to the model as an error.
 - **Discovery (`src/cbom/`)**: polyglot scanner, coverage ledger, HNDL risk scoring (P0–P3), CycloneDX 1.7 CBOM.
 - **Live TLS Red-Teamer (`src/redteam/tls_probe.py`)**: hybrid `X25519MLKEM768`, classical fallback, MTU fragmentation drops, origin gaps behind CDNs/load balancers.
 - **Isolated sandbox (`src/remediation/sandbox.py`)**: Docker (`--network none`, `--read-only`, `--cap-drop ALL`), works Docker-out-of-Docker by streaming the repo over stdin; clearly-labelled process fallback.
@@ -47,7 +49,7 @@ the prompt:**
 ## Run an agentic audit at a customer site
 
 Run from a machine inside the customer's network so internal endpoints are reachable. You need: read access to
-the repo, the list of in-scope hosts, a Gemini API key (or Vertex AI), and ideally access to a Docker daemon.
+the repo, the list of in-scope hosts, an API key for one model provider, and ideally access to a Docker daemon.
 
 ```bash
 export GEMINI_API_KEY="your-api-key"
@@ -70,6 +72,25 @@ docker run --rm \
 On **macOS Docker Desktop** replace `--group-add …` with `--user root` (the socket there is root-only).
 Without the socket mount, fixes are verified with process isolation, which is labelled as weaker in the report.
 
+### Choosing the model provider
+
+| Provider | Credentials | Default model | Notes |
+|---|---|---|---|
+| `gemini` (default) | `GEMINI_API_KEY`, or Vertex AI (`GOOGLE_GENAI_USE_VERTEXAI=true`) | `gemini-2.5-flash` | |
+| `claude` | `ANTHROPIC_API_KEY` (or an `ant auth login` profile) | `claude-opus-5-5` | Adaptive thinking, `--effort high` by default, streamed tool inputs, prompt caching, server-side refusal fallbacks (`--no-claude-fallbacks` to disable) |
+| `openrouter` | `OPENROUTER_API_KEY` | `z-ai/glm-5.3` | Any tool-capable open model (`--model qwen/qwen3-coder`, `deepseek/…`, `moonshotai/…`). Routes only to providers that support tools and do not retain prompts, unless you pass `--openrouter-allow-data-collection` |
+
+```bash
+docker run --rm -e ANTHROPIC_API_KEY ... ghcr.io/sundi133/pqc-security-suite:latest \
+  python -m src.agents.swarm --provider claude --repo /scan --out /out/pack --host api.customer.com
+
+docker run --rm -e OPENROUTER_API_KEY ... ghcr.io/sundi133/pqc-security-suite:latest \
+  python -m src.agents.swarm --provider openrouter --model z-ai/glm-5.3 --repo /scan --out /out/pack
+```
+
+`PQC_PROVIDER` / `PQC_MODEL` set the same defaults via the environment (used by `docker compose run audit`).
+The provider and model are recorded in the signed proof bundle.
+
 Or without Docker, from a checkout with Python 3.12, liboqs 0.16 and OpenSSL 3.5:
 
 ```bash
@@ -86,7 +107,9 @@ python -m src.agents.swarm --repo /path/to/target-repo --host api.yourdomain.com
 | `--allow-untested-fixes` | Accept re-scan-verified fixes when no tests can run (marked "NOT RUN" in the report) |
 | `--aws-region R` / `--k8s-namespace N` | Add AWS KMS keys / Kubernetes TLS secrets to the CBOM (uses ambient credentials / in-cluster config) |
 | `--signing-key PATH` | Persistent ML-DSA prover key (created on first use, `PATH.pub` is the public key to give auditors) |
-| `--model M`, `--max-steps N` | Gemini model and turn budget |
+| `--provider P` | `gemini` (default), `claude` or `openrouter` |
+| `--model M`, `--max-steps N` | Model id for the chosen provider, and turn budget |
+| `--effort E` | Claude effort: `low` … `max` (default `high`) |
 
 Hand the customer `audit-out/pack/audit-pack.zip`, plus `remediation.patch` to apply on a branch:
 
@@ -100,9 +123,10 @@ Anyone can verify the pack; pin your public key to prove it came from you:
 python -m src.agents.verify audit-out/pack/audit-pack.zip --pubkey keys/prover.key.pub
 ```
 
-**Data handling:** source excerpts the agent reads are sent to the model provider. Where that is not allowed, use
-Vertex AI in the customer's own GCP project (`GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`,
-`GOOGLE_CLOUD_LOCATION`) or drive the tools from an approved MCP client.
+**Data handling:** source excerpts the agent reads are sent to the model provider you choose. Where that is not
+allowed, use Vertex AI in the customer's own GCP project (`GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`,
+`GOOGLE_CLOUD_LOCATION`), keep OpenRouter's default no-data-collection routing, or drive the tools from an approved
+MCP client.
 
 ## Image layout
 
@@ -150,7 +174,7 @@ export PQC_SANDBOX_IMAGE=ghcr.io/sundi133/pqc-security-suite:latest
 
 ## Testing
 
-**1. Unit + integration tests**: crypto engine, envelopes, polyglot discovery, HNDL scoring, TLS prober (mocked and against a live local hybrid-TLS server), every agent guardrail, the full Cartographer → Reporter pipeline, the Gemini function-calling loop, signing/verification and the MCP server:
+**1. Unit + integration tests**: crypto engine, envelopes, polyglot discovery, HNDL scoring, TLS prober (mocked and against a live local hybrid-TLS server), every agent guardrail, the full Cartographer → Reporter pipeline, the Gemini, Claude and OpenRouter tool loops (real SDK types, fake transport), signing/verification and the MCP server:
 
 ```bash
 docker compose up --build --abort-on-container-exit
