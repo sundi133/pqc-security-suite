@@ -110,7 +110,10 @@ def test_polyglot_discovery_and_coverage_ledger(customer_repo):
         ("certs/server.crt", "RSA-2048"),
     }
     assert expected <= got, expected - got
-    assert not any("ok-nginx" in f.location for f in findings), "hybrid ML-KEM config must not be flagged"
+    assert not any("ok-nginx" in f.location and f.nist_quantum_level == 0 for f in findings), \
+        "hybrid ML-KEM config must not be flagged as vulnerable"
+    ok = next(f for f in findings if "ok-nginx" in f.location)
+    assert ok.nist_quantum_level == 3 and ok.detector == "config-pq-groups", "migrated config is inventoried as safe"
     assert not any("node_modules" in f.location for f in findings)
     assert not any(f.algorithm == "EC" for f in findings), "commented-out code must be ignored"
     assert "node_modules" in ledger["not_scanned"]["excluded_directories"]
@@ -133,8 +136,8 @@ def test_hndl_signatures_rank_below_key_establishment(primitive, exposure, ttl, 
 def _fake_openssl(table):
     def fake(cmd, **_kw):
         target = cmd[cmd.index("-connect") + 1]
-        group = cmd[cmd.index("-groups") + 1]
-        grp = table[(target, group)]
+        group = cmd[cmd.index("-groups") + 1] if "-groups" in cmd else "default"
+        grp = table.get((target, group))  # unknown group/target: server does not support it
         out = f"Negotiated TLS1.3 group: {grp}\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\n" if grp else \
               "New, (NONE), Cipher is (NONE)\n"
         return subprocess.CompletedProcess(cmd, 0 if grp else 1, stdout=out, stderr="")
@@ -184,7 +187,7 @@ def _python_finding_id(repo: Path) -> str:
 def fake_probe(monkeypatch):
     calls = []
 
-    def fake(host, port=443, origin=None, include_transcripts=False):
+    def fake(host, port=443, origin=None, include_transcripts=False, **_kw):
         calls.append(host)
         return {"target": f"{host}:{port}", "verdict": "CLASSICAL_ONLY_FALLBACK", "remediation": "upgrade",
                 "pqc_probe": {"negotiated_group": "NONE", "transcript": "..."}, "classical_probe": {}}
@@ -223,7 +226,11 @@ def test_full_agentic_audit_pipeline(customer_repo, tmp_path, fake_probe):
 
     before = json.loads((out / "cbom-before.json").read_text())
     after = json.loads((out / "cbom-after.json").read_text())
-    assert len(after["components"]) == len(before["components"]) - 1  # real re-scan, not model-supplied
+    vuln = lambda cb: [c for c in cb["components"] if c["cryptoProperties"]["algorithmProperties"]["nistQuantumSecurityLevel"] == 0]
+    assert len(vuln(after)) == len(vuln(before)) - 1  # real re-scan, not model-supplied
+    safe = [c for c in after["components"] if c not in vuln(after)]
+    assert [(c["name"], c["cryptoProperties"]["algorithmProperties"]["nistQuantumSecurityLevel"]) for c in safe] \
+        == [("ML-KEM-768", 3), ("TLS-groups:X25519MLKEM768:X25519", 3)], "migrated assets are inventoried as safe"
 
     plan = (out / "REMEDIATION-PLAN.md").read_text()
     assert "Phase 4 — P3-LOW" in plan and "✅ fixed" in plan and "KMS key needs rotation." in plan

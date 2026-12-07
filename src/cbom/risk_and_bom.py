@@ -1,6 +1,16 @@
+import hashlib
+import os
+import re
 import uuid
 from datetime import datetime, timezone
+
 from src.cbom.ast_scanner import CryptoFinding
+
+# Planning horizon for a cryptographically relevant quantum computer (CRQC). NIST IR 8547 disallows
+# quantum-vulnerable public-key crypto after 2035; override with PQC_CRQC_YEAR for your threat model.
+DEFAULT_CRQC_YEAR = 2035
+# Typical migration effort (years) by where the crypto lives: Mosca's "y".
+MIGRATION_YEARS = {"code": 2, "config": 1, "certificate": 2, "aws_kms": 3, "k8s": 2, "endpoint": 2}
 
 
 def score_hndl_risk(f: CryptoFinding) -> dict:
@@ -24,35 +34,90 @@ def score_hndl_risk(f: CryptoFinding) -> dict:
     return {"priority": priority, "score": max(0, min(score, 100))}
 
 
-def build_cyclonedx_1_7_cbom(findings: list[CryptoFinding]) -> dict:
-    components = []
-    for idx, f in enumerate(findings, start=1):
-        risk = score_hndl_risk(f)
-        components.append({
-            "type": "cryptographic-asset",
-            "bom-ref": f"crypto-{idx:03d}",
-            "name": f.algorithm,
-            "cryptoProperties": {
-                "assetType": "algorithm",
-                "algorithmProperties": {
-                    "primitive": f.primitive,
-                    "algorithmFamily": f.algorithm.split("-")[0].split("_")[0],
-                    "nistQuantumSecurityLevel": f.nist_quantum_level,
-                },
+def crqc_year() -> int:
+    try:
+        return int(os.environ.get("PQC_CRQC_YEAR", DEFAULT_CRQC_YEAR))
+    except ValueError:
+        return DEFAULT_CRQC_YEAR
+
+
+def mosca(f: CryptoFinding, now: datetime | None = None) -> dict:
+    """Mosca's inequality: if data shelf-life (x) + migration time (y) > time until a CRQC (z), the data is
+    already at risk today, because ciphertext recorded now will still matter when it can be decrypted."""
+    year = (now or datetime.now(timezone.utc)).year
+    x = int(f.data_ttl_years)
+    y = next((v for k, v in MIGRATION_YEARS.items() if f.source.startswith(k)), 2)
+    z = max(crqc_year() - year, 0)
+    if f.nist_quantum_level > 0:
+        return {"status": "n/a (quantum-safe)", "x": x, "y": y, "z": z}
+    if f.primitive == "signature":
+        # Signatures are not harvestable; they must be migrated before the CRQC arrives (y > z).
+        at_risk = y > z
+        status = "MIGRATION LATE" if at_risk else f"migrate by {year + z - y}"
+    else:
+        at_risk = x + y > z
+        status = "AT RISK NOW" if at_risk else f"safe to start by {year + z - x - y}"
+    return {"status": status, "at_risk": at_risk, "x": x, "y": y, "z": z}
+
+
+def compliance(f: CryptoFinding) -> dict:
+    """NIST IR 8547 transition status and CNSA 2.0 exclusive-use deadline for one finding."""
+    if f.nist_quantum_level > 0:
+        return {"nist_ir_8547": "approved (FIPS 203/204/205)", "cnsa2": "compliant"}
+    sizes = [int(n) for n in re.findall(r"(?<!\d)(\d{3,5})(?!\d)", f.algorithm)]
+    rsa_112 = "RSA" in f.algorithm.upper() and any(n <= 2048 for n in sizes)
+    nist = "deprecated after 2030, disallowed after 2035" if rsa_112 else "disallowed after 2035"
+    if f.primitive == "signature":
+        cnsa = "2030 if used for software/firmware signing; otherwise 2033"
+    elif f.source.startswith(("endpoint", "config", "aws_kms", "k8s")):
+        cnsa = "2033 (web/cloud services, networking; prefer CNSA 2.0 algorithms now)"
+    else:
+        cnsa = "2033 (custom applications / legacy: update or replace)"
+    return {"nist_ir_8547": nist, "cnsa2": cnsa}
+
+
+def fingerprint(f: CryptoFinding) -> str:
+    """Line-number-independent identity of a finding, stable across unrelated edits (for baselines / SARIF)."""
+    file = re.sub(r":\d+$", "", f.location)
+    evidence = re.sub(r"\s+", " ", getattr(f, "evidence", "") or "").strip()
+    return hashlib.sha256(f"{f.source}|{file}|{f.algorithm}|{getattr(f, 'detector', '')}|{evidence}".encode()).hexdigest()[:20]
+
+
+def component_for(f: CryptoFinding, ref: str) -> dict:
+    risk = score_hndl_risk(f)
+    m, c = mosca(f), compliance(f)
+    return {
+        "type": "cryptographic-asset",
+        "bom-ref": ref,
+        "name": f.algorithm,
+        "cryptoProperties": {
+            "assetType": "algorithm",
+            "algorithmProperties": {
+                "primitive": f.primitive,
+                "algorithmFamily": f.algorithm.split("-")[0].split("_")[0],
+                "nistQuantumSecurityLevel": f.nist_quantum_level,
             },
-            "properties": [
-                {"name": "pqc:source", "value": f.source},
-                {"name": "pqc:location", "value": f.location},
-                {"name": "pqc:hndl-priority", "value": risk["priority"]},
-                {"name": "pqc:hndl-score", "value": str(risk["score"])},
-                {"name": "pqc:remediation", "value": f.remediation_hint},
-                {"name": "pqc:primitive", "value": f.primitive},
-                {"name": "pqc:exposure", "value": f.exposure},
-                {"name": "pqc:data-ttl-years", "value": str(f.data_ttl_years)},
-                *([{"name": "pqc:detector", "value": f.detector}] if getattr(f, "detector", "") else []),
-                *([{"name": "pqc:evidence", "value": f.evidence}] if getattr(f, "evidence", "") else []),
-            ],
-        })
+        },
+        "properties": [
+            {"name": "pqc:source", "value": f.source},
+            {"name": "pqc:location", "value": f.location},
+            {"name": "pqc:hndl-priority", "value": risk["priority"]},
+            {"name": "pqc:hndl-score", "value": str(risk["score"])},
+            {"name": "pqc:remediation", "value": f.remediation_hint},
+            {"name": "pqc:primitive", "value": f.primitive},
+            {"name": "pqc:exposure", "value": f.exposure},
+            {"name": "pqc:data-ttl-years", "value": str(f.data_ttl_years)},
+            {"name": "pqc:mosca", "value": m["status"]},
+            {"name": "pqc:nist-ir-8547", "value": c["nist_ir_8547"]},
+            {"name": "pqc:cnsa2-exclusive-by", "value": c["cnsa2"]},
+            {"name": "pqc:fingerprint", "value": fingerprint(f)},
+            *([{"name": "pqc:detector", "value": f.detector}] if getattr(f, "detector", "") else []),
+            *([{"name": "pqc:evidence", "value": f.evidence}] if getattr(f, "evidence", "") else []),
+        ],
+    }
+
+
+def build_cyclonedx_1_7_cbom(findings: list[CryptoFinding]) -> dict:
     return {
         "bomFormat": "CycloneDX",
         "specVersion": "1.7",
@@ -60,7 +125,8 @@ def build_cyclonedx_1_7_cbom(findings: list[CryptoFinding]) -> dict:
         "version": 1,
         "metadata": {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "tools": {"components": [{"type": "application", "name": "pqc-cbom-engine", "version": "2.1.0"}]},
+            "tools": {"components": [{"type": "application", "name": "pqc-cbom-engine", "version": "2.2.0"}]},
+            "properties": [{"name": "pqc:crqc-planning-year", "value": str(crqc_year())}],
         },
-        "components": components,
+        "components": [component_for(f, f"crypto-{idx:03d}") for idx, f in enumerate(findings, start=1)],
     }

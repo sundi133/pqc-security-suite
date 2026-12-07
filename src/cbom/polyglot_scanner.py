@@ -15,6 +15,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 
 from src.cbom.ast_scanner import CryptoFinding
+from src.cbom.toolchain_scanner import is_toolchain_file, scan_toolchain
 
 KEM_HINT = "Migrate key establishment to hybrid X25519MLKEM768 / ML-KEM-768 (FIPS 203) via CryptoAgileEngine"
 SIG_HINT = "Migrate signatures to ML-DSA-65 (FIPS 204) via CryptoAgileEngine; plan dual-signing during rollout"
@@ -32,10 +33,40 @@ class Rule:
     exposure: str
     ttl: int
     hint: str
+    level: int = 0  # NIST PQ security level; > 0 marks an already quantum-safe asset
 
 
-def _r(rule_id, regex, algorithm, primitive, exposure="internal", ttl=10, hint=KEM_HINT, flags=0):
-    return Rule(rule_id, re.compile(regex, flags), algorithm, primitive, exposure, ttl, hint)
+def _r(rule_id, regex, algorithm, primitive, exposure="internal", ttl=10, hint=KEM_HINT, flags=0, level=0):
+    return Rule(rule_id, re.compile(regex, flags), algorithm, primitive, exposure, ttl, hint, level)
+
+
+PQ_DONE = "Quantum-safe (FIPS 203/204/205): keep, and track parameter-set policy"
+
+
+def _pq(rule_id, regex, algorithm, primitive, level=3, flags=0):
+    return _r(rule_id, regex, algorithm, primitive, "internal", 10, PQ_DONE, flags, level)
+
+
+# Positive detections: the inventory must show what is already migrated, not only what is broken.
+PQ_RULES_JVM = [
+    _pq("java-pq-kem", r'KEM\.getInstance\(\s*"(ML-KEM(?:-\d+)?)"', "{1}", "kem"),
+    _pq("java-pq-sig", r'(?:Signature|KeyPairGenerator)\.getInstance\(\s*"(ML-DSA(?:-\d+)?|SLH-DSA[\w-]*)"', "{1}",
+        "signature"),
+]
+PQ_RULES_GO = [
+    _pq("go-pq-mlkem", r"\bmlkem\.(?:GenerateKey|NewEncapsulationKey|NewDecapsulationKey)(768|1024)\b", "ML-KEM-{1}", "kem"),
+    _pq("go-pq-tls", r"\btls\.(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024)\b", "{1}", "key-agree"),
+]
+PQ_RULES_PY = [
+    _pq("py-oqs-kem", r"oqs\.KeyEncapsulation\(\s*['\"](ML-KEM-\d+|Kyber\d+)['\"]", "{1}", "kem"),
+    _pq("py-oqs-sig", r"oqs\.Signature\(\s*['\"](ML-DSA-\d+|SLH-DSA[\w-]*|Falcon-\d+)['\"]", "{1}", "signature"),
+]
+PQ_RULES_CONFIG = [
+    _pq("config-pq-groups", r"^\s*(?:ssl_ecdh_curve|Groups|Curves|ssl-default-bind-curves|ecdh_curves\s*:|"
+        r"SSLOpenSSLConfCmd\s+(?:Curves|Groups))\s*=?\s*\[?([^;\n\]]*MLKEM[^;\n\]]*)", "TLS-groups:{1}", "key-agree",
+        flags=re.M | re.I),
+    _pq("ssh-pq-kex", r"^\s*KexAlgorithms\s+(\S*mlkem\S*)", "SSH-KEX:{1}", "key-agree", flags=re.M | re.I),
+]
 
 
 _CLASSIC_KP = r"(RSA|EC|DSA|DH|DiffieHellman|ECDH|ECDSA|XDH|X25519|X448|Ed25519|Ed448|EdDSA)"
@@ -48,6 +79,8 @@ JAVA_RULES = [
     _r("java-cipher-rsa", r'Cipher\.getInstance\(\s*"(RSA[^"]*)"', "{1}", "pke", "data_at_rest", 15, PKE_HINT),
     _r("java-jwt", r"(?:SignatureAlgorithm|Algorithm|JWSAlgorithm)\.(RS256|RS384|RS512|ES256|ES384|ES512|PS256|RSA256|RSA512|ECDSA256|ECDSA384)\b",
        "JWT-{1}", "signature", "external", 3, SIG_HINT),
+    _r("java-tls-groups", r"setNamedGroups\(\s*new\s+String\[\]\s*\{(?![^}]*MLKEM)([^}]*)\}", "TLS-groups:{1}",
+       "key-agree", "external", 10, TLS_HINT),
 ]
 
 GO_RULES = [
@@ -60,6 +93,9 @@ GO_RULES = [
     _r("go-dsa", r"\bdsa\.GenerateKey\(", "DSA", "signature", hint=SIG_HINT),
     _r("go-jwt", r"\bjwt\.SigningMethod(RS256|RS384|RS512|ES256|ES384|ES512|PS256)\b",
        "JWT-{1}", "signature", "external", 3, SIG_HINT),
+    # crypto/tls: explicit CurvePreferences without X25519MLKEM768 disables Go 1.24's default hybrid group
+    _r("go-tls-curves", r"CurvePreferences\s*:\s*\[\]tls\.CurveID\{(?![^}]*MLKEM)([^}]*)\}",
+       "TLS-groups:{1}", "key-agree", "external", 10, TLS_HINT),
 ]
 
 JS_RULES = [
@@ -71,6 +107,8 @@ JS_RULES = [
     _r("js-forge-rsa", r"\bpki\.rsa\.generateKeyPair\(", "RSA", "pke"),
     _r("js-jwt", r"algorithms?\s*:\s*\[?\s*['\"](RS256|RS384|RS512|ES256|ES384|ES512|PS256)['\"]",
        "JWT-{1}", "signature", "external", 3, SIG_HINT),
+    _r("js-tls-ecdhcurve", r"ecdhCurve\s*:\s*['\"](?![^'\"]*MLKEM)([^'\"]+)['\"]", "TLS-groups:{1}", "key-agree",
+       "external", 10, TLS_HINT),
 ]
 
 CSHARP_RULES = [
@@ -109,6 +147,20 @@ CONFIG_RULES = [
     _r("aws-elb-policy-no-pq", r"(?:ssl_policy|SslPolicy)\"?\s*[=:]\s*\"?(ELBSecurityPolicy-(?![^\"\s]*PQ)[\w-]+)",
        "AWS-ELB-{1}", "key-agree", "external", 10,
        "Switch to a post-quantum ELB policy (e.g. ELBSecurityPolicy-TLS13-1-2-PQ-*)"),
+    # Java system property / Spring / Envoy / HAProxy / Apache / ingress-nginx
+    _r("jdk-named-groups", r"jdk\.tls\.namedGroups\s*[=:]\s*\"?(?![^\n\"]*MLKEM)([^\n\"]+)", "TLS-groups:{1}", "key-agree",
+       "external", 10, TLS_HINT),
+    _r("envoy-ecdh-curves", r"ecdh_curves\s*:\s*\[?(?![^\]\n]*MLKEM)([^\]\n]+)", "TLS-groups:{1}", "key-agree",
+       "external", 10, TLS_HINT),
+    _r("haproxy-curves", r"^\s*(?:ssl-default-bind-curves|curves)\s+(?![^\n]*MLKEM)(\S+)", "TLS-groups:{1}", "key-agree",
+       "external", 10, TLS_HINT, re.M),
+    _r("apache-curves", r"SSLOpenSSLConfCmd\s+(?:Curves|Groups)\s+(?![^\n]*MLKEM)(\S+)", "TLS-groups:{1}", "key-agree",
+       "external", 10, TLS_HINT),
+    _r("ingress-nginx-curve", r"ssl-ecdh-curve\"?\s*:\s*\"?(?![^\n]*MLKEM)([^\"\n]+)", "TLS-groups:{1}", "key-agree",
+       "external", 10, TLS_HINT),
+    # OpenSSH server/client: KexAlgorithms without ML-KEM / sntrup hybrids
+    _r("ssh-kex", r"^\s*KexAlgorithms\s+(?![^\n]*(?:mlkem|sntrup))(\S+)", "SSH-KEX:{1}", "key-agree", "external", 10,
+       "Add mlkem768x25519-sha256 (OpenSSH 9.9+) first in KexAlgorithms", re.M | re.I),
     # Kubernetes / cert-manager
     _r("k8s-cert-algorithm", r"^\s*algorithm:\s*(RSA|ECDSA)\s*$", "cert-manager-{1}", "signature",
        "internal", 7, "Plan ML-DSA certificate rotation; enable hybrid X25519MLKEM768 for mTLS", re.M),
@@ -128,8 +180,26 @@ for _exts, _lang, _rules in [
     for _e in _exts:
         EXT_RULES[_e] = (_lang, _rules)
 
+_PQ_BY_RULESET = {id(JAVA_RULES): PQ_RULES_JVM, id(GO_RULES): PQ_RULES_GO, id(CONFIG_RULES): PQ_RULES_CONFIG}
+
+
+_PQ_LEVELS = {"ML-KEM-512": 1, "ML-KEM-768": 3, "ML-KEM-1024": 5, "MLKEM1024": 5, "ML-DSA-44": 2, "ML-DSA-65": 3,
+              "ML-DSA-87": 5}
+
+
+def _level_for(alg: str, rule: Rule) -> int:
+    """NIST security category from the parameter set when it is named, else the rule's default."""
+    return next((lvl for name, lvl in _PQ_LEVELS.items() if name in alg.upper()), rule.level)
+
+
+def scan_python_pq(text: str, rel_path: str) -> list[CryptoFinding]:
+    """Already-migrated PQC in Python (the AST pass only reports vulnerable crypto)."""
+    return scan_text(text, rel_path, PQ_RULES_PY, "python")
+
+
 CERT_EXTS = {".pem", ".crt", ".cer", ".der", ".key", ".p8"}
-CONFIG_FILENAMES = {"nginx.conf", "openssl.cnf", "haproxy.cfg", "httpd.conf", "ssl.conf"}
+CONFIG_FILENAMES = {"nginx.conf", "openssl.cnf", "haproxy.cfg", "httpd.conf", "ssl.conf", "sshd_config", "ssh_config",
+                    "java.security"}
 
 
 def classify(path: Path) -> str | None:
@@ -142,12 +212,14 @@ def classify(path: Path) -> str | None:
     if path.name in CONFIG_FILENAMES:
         return "config"
     hit = EXT_RULES.get(suffix)
-    return hit[0] if hit else None
+    if hit:
+        return hit[0]
+    return "toolchain" if is_toolchain_file(path) else None
 
 
 def scan_text(text: str, rel_path: str, rules: list[Rule], lang: str) -> list[CryptoFinding]:
     findings = []
-    for rule in rules:
+    for rule in rules + _PQ_BY_RULESET.get(id(rules), []):
         for m in rule.pattern.finditer(text):
             line_no = text.count("\n", 0, m.start()) + 1
             line = text.splitlines()[line_no - 1] if text else ""
@@ -161,7 +233,7 @@ def scan_text(text: str, rel_path: str, rules: list[Rule], lang: str) -> list[Cr
                 location=f"{rel_path}:{line_no}",
                 algorithm=alg,
                 primitive=rule.primitive,
-                nist_quantum_level=0,
+                nist_quantum_level=_level_for(alg, rule) if rule.level else 0,
                 exposure=rule.exposure,
                 data_ttl_years=rule.ttl,
                 remediation_hint=rule.hint,
@@ -254,5 +326,10 @@ def scan_file(path: Path, rel_path: str) -> tuple[str | None, list[CryptoFinding
     if lang == "certificate":
         return lang, scan_certificate_file(data, rel_path)
     text = data.decode("utf-8", errors="replace")
+    findings = scan_toolchain(text, rel_path, "Dockerfile" if path.name not in ("go.mod", "pom.xml", "build.gradle",
+                              "build.gradle.kts", ".java-version", ".tool-versions") else path.name) \
+        if is_toolchain_file(path) else []
+    if lang == "toolchain":
+        return lang, findings
     rules = CONFIG_RULES if path.name in CONFIG_FILENAMES else EXT_RULES[path.suffix.lower()][1]
-    return lang, scan_text(text, rel_path, rules, lang)
+    return lang, findings + scan_text(text, rel_path, rules, lang)

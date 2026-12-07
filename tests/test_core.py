@@ -177,8 +177,8 @@ Protocol: TLSv1.3
 
 def _fake_run(responses):
     def fake(cmd, **_kw):
-        group = cmd[cmd.index("-groups") + 1]
-        r = responses[group]
+        group = cmd[cmd.index("-groups") + 1] if "-groups" in cmd else "default"
+        r = responses.get(group, (1, "New, (NONE), Cipher is (NONE)"))
         if isinstance(r, Exception):
             raise r
         return subprocess.CompletedProcess(cmd, r[0], stdout=r[1], stderr="")

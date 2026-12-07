@@ -30,7 +30,11 @@ from pathlib import Path
 from src.agents import artifacts as A
 from src.agility.engine import CryptoAgileEngine
 from src.cbom.repo_scanner import SKIP_DIRS, scan_file_any, scan_repository
-from src.cbom.risk_and_bom import build_cyclonedx_1_7_cbom
+from src.cbom.risk_and_bom import build_cyclonedx_1_7_cbom, component_for, fingerprint
+from src.redteam.findings import endpoint_findings
+from src.redteam.identity_probe import probe_identity
+from src.redteam.ssh_probe import probe_ssh_kex
+from src.redteam.targets import TargetError, host_matches, parse_target
 from src.redteam.tls_probe import probe_endpoint_pqc
 from src.remediation.sandbox import SANDBOX_IGNORE, make_patch, run_isolated_surgeon_verification
 
@@ -39,6 +43,7 @@ TEST_FILE_PATTERNS = ("test_*.py", "*_test.py", "*_test.go", "*Test.java", "*Tes
 TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec"}
 MAX_FIX_ATTEMPTS = 3
 MAX_READ_LINES = 400
+NON_CODE_SOURCES = ("aws_kms", "k8s", "endpoint")
 
 
 class ToolError(Exception):
@@ -85,7 +90,8 @@ class AuditSession:
                origins: dict[str, str] | None = None, test_cmd: str | None = None, sandbox_image: str | None = None,
                use_docker: bool = True, allow_untested_fixes: bool = False, aws_regions: list[str] | None = None,
                k8s_namespaces: list[str] | None = None, policy_path: str = "config/policy.yaml",
-               signing_key: str | None = None, agent: dict | None = None) -> "AuditSession":
+               signing_key: str | None = None, agent: dict | None = None,
+               probe_discovered_hosts: bool = False) -> "AuditSession":
         repo = Path(repo).resolve()
         if not repo.is_dir():
             raise ToolError(f"Repository not found: {repo}")
@@ -97,14 +103,21 @@ class AuditSession:
             raise ToolError(f"{out} already contains an audit; choose an empty output directory.")
         workspace = out / "workspace"
         shutil.copytree(repo, workspace, ignore=SANDBOX_IGNORE, symlinks=True)
-        hosts = {h.lower() for h in (allowed_hosts or [])}
-        origins = {k.lower(): v for k, v in (origins or {}).items()}
-        hosts |= {v.split(":")[0].strip("[]").lower() for v in origins.values()}
+        try:
+            targets = [parse_target(h) for h in (allowed_hosts or [])]
+            origin_targets = {parse_target(k).host: parse_target(v) for k, v in (origins or {}).items()}
+        except TargetError as exc:
+            raise ToolError(str(exc)) from exc
+        hosts = {t.host for t in targets} | {t.host for t in origin_targets.values()}
+        origins = {h: (t.hostport if t.explicit_port else t.host) for h, t in origin_targets.items()}
         state = {
             "run_id": f"pqc-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}",
             "created": _now(),
             "repo": str(repo),
             "allowed_hosts": sorted(hosts),
+            "targets": [t.to_dict() for t in targets if not t.wildcard],
+            "probe_discovered_hosts": probe_discovered_hosts,
+            "discovered_hosts": [],
             "origins": origins,
             "test_cmd": test_cmd if test_cmd is not None else detect_test_command(repo),
             "sandbox_image": sandbox_image,
@@ -185,9 +198,12 @@ class AuditSession:
         findings, ledger = scan_repository(self.repo)
         findings += self._cloud_findings(ledger)
         cbom = build_cyclonedx_1_7_cbom(findings)
+        for ep in self._endpoints():
+            cbom["components"] += self._endpoint_components(ep)
         (self.out / "cbom-before.json").write_text(json.dumps(cbom, indent=2))
         (self.out / "coverage-ledger.json").write_text(json.dumps(ledger, indent=2))
         self.state["discovered"] = _now()
+        self.state["discovered_hosts"] = sorted(ledger.get("outbound_endpoints", {}))
         self._save()
         prio = Counter(A.props(c)["pqc:hndl-priority"] for c in cbom["components"])
         langs = Counter(A.props(c)["pqc:source"] for c in cbom["components"])
@@ -199,7 +215,11 @@ class AuditSession:
             "unsupported_extensions": dict(list(ledger["not_scanned"]["unsupported_extensions"].items())[:10]),
             "scanners": ledger["scanners"],
             "test_cmd": self.state["test_cmd"] or "(none detected)",
-            "next": "Use list_findings to page through findings (highest risk first).",
+            "outbound_hosts": {h: v for h, v in list(ledger.get("outbound_endpoints", {}).items())[:25]},
+            "outbound_hosts_probeable": bool(self.state.get("probe_discovered_hosts")),
+            "next": "Use list_findings to page through findings (highest risk first)."
+                    + (" Outbound hosts may be probed with probe_endpoint (operator opted in)."
+                       if self.state.get("probe_discovered_hosts") else ""),
         }
 
     def _cbom(self, name: str = "cbom-before.json") -> dict:
@@ -237,7 +257,8 @@ class AuditSession:
                 "priority": p.get("pqc:hndl-priority"), "score": int(p.get("pqc:hndl-score", 0)),
                 "source": p.get("pqc:source"), "evidence": p.get("pqc:evidence", ""),
                 "remediation": p.get("pqc:remediation"), "status": st,
-                "fixable_in_repo": not p.get("pqc:source", "").startswith(("aws_kms", "k8s")),
+                "fixable_in_repo": not p.get("pqc:source", "").startswith(NON_CODE_SOURCES),
+                "mosca": p.get("pqc:mosca"), "deadline": p.get("pqc:nist-ir-8547"),
             })
         limit = max(1, min(int(limit), 100))
         page = rows[int(offset): int(offset) + limit]
@@ -291,32 +312,66 @@ class AuditSession:
 
     # ------------------------------------------------------------------ Red-Teamer
     def _in_scope(self, host: str) -> bool:
-        host = host.lower().strip("[]")
-        return any(host == h or (h.startswith("*.") and host.endswith(h[1:])) for h in self.state["allowed_hosts"])
+        if any(host_matches(host, h) for h in self.state["allowed_hosts"]):
+            return True
+        return bool(self.state.get("probe_discovered_hosts")) and \
+            host.lower().strip("[]") in self.state.get("discovered_hosts", [])
 
-    def probe_endpoint(self, host: str, port: int = 443, origin: str = "") -> dict:
-        """Probe an in-scope TLS endpoint for X25519MLKEM768, MTU drops and (with an origin) origin gaps."""
-        if not self._in_scope(host):
-            raise ToolError(f"{host} is not in the authorized scope {self.state['allowed_hosts']}. "
+    def probe_endpoint(self, host: str, port: int = 0, origin: str = "") -> dict:
+        """Probe an in-scope endpoint for post-quantum readiness. `host` may be a host, host:port or URL:
+        https:// (TLS), smtp:// imap:// ldap:// postgres:// mysql:// ... (STARTTLS), ssh:// (SSH key exchange),
+        oidc:// (identity provider token-signing keys). port=0 uses the target's port. With an origin, also checks
+        the CDN/LB-to-origin hop (ORIGIN_GAP). Results join the CBOM as live findings."""
+        try:
+            t = parse_target(host)
+        except TargetError as exc:
+            raise ToolError(str(exc)) from exc
+        if not self._in_scope(t.host):
+            raise ToolError(f"{t.host} is not in the authorized scope {self.state['allowed_hosts']}. "
                             "Only operator-approved hosts may be probed.")
-        origin = origin or self.state["origins"].get(host.lower(), "")
-        if origin and not self._in_scope(origin.split(":")[0]):
-            raise ToolError(f"Origin {origin} is not in the authorized scope.")
-        res = probe_endpoint_pqc(host, int(port), origin or None, include_transcripts=True)
+        if not t.explicit_scheme and not t.explicit_port:
+            # Bare host: use what the operator configured for it (scheme and port), if anything.
+            configured = [c for c in self.state.get("targets", []) if c["host"] == t.host]
+            if configured:
+                t = parse_target(configured[0]["canonical"])
+        port = int(port) or t.port
+        if t.protocol == "ssh":
+            res = probe_ssh_kex(t.host, port, include_transcripts=True)
+        elif t.protocol == "oidc":
+            res = probe_identity(t.host, port)
+        else:
+            origin = origin or self.state["origins"].get(t.host, "")
+            if origin and not self._in_scope(parse_target(origin).host):
+                raise ToolError(f"Origin {origin} is not in the authorized scope.")
+            res = probe_endpoint_pqc(t.host, port, origin or None, include_transcripts=True,
+                                     starttls=t.starttls, deep=True)
         path = self.out / "endpoint-transcripts.json"
         log = json.loads(path.read_text()) if path.exists() else []
         log.append({"probed": _now(), **res})
         path.write_text(json.dumps(log, indent=2))
-        slim = {k: v for k, v in res.items() if not k.endswith("_probe")}
-        slim["negotiated_group"] = res["pqc_probe"]["negotiated_group"]
-        slim["summary"] = f"{res['target']}: {res['verdict']}"
+        comps = self._endpoint_components(res)
+        if (self.out / "cbom-before.json").exists():
+            cbom = self._cbom()
+            mine = {c["bom-ref"] for c in comps}
+            prefix = f"ep-{hashlib.sha256((res.get('protocol', 'tls') + res['target']).encode()).hexdigest()[:8]}-"
+            cbom["components"] = [c for c in cbom["components"]
+                                  if not c["bom-ref"].startswith(prefix) and c["bom-ref"] not in mine] + comps
+            (self.out / "cbom-before.json").write_text(json.dumps(cbom, indent=2))
+        slim = {k: v for k, v in res.items() if not k.endswith("_probe") and k not in ("certificate_chain", "kexinit")}
+        slim["finding_ids"] = [c["bom-ref"] for c in comps]
+        slim["summary"] = f"{res['target']} [{res.get('protocol', 'tls')}]: {res['verdict']}"
         return slim
+
+    @staticmethod
+    def _endpoint_components(res: dict) -> list[dict]:
+        prefix = f"ep-{hashlib.sha256((res.get('protocol', 'tls') + res['target']).encode()).hexdigest()[:8]}-"
+        return [component_for(f, prefix + fingerprint(f)[:6]) for f in endpoint_findings(res)]
 
     def _endpoints(self) -> list[dict]:
         path = self.out / "endpoint-transcripts.json"
-        latest: dict[str, dict] = {}
+        latest: dict[tuple, dict] = {}
         for e in (json.loads(path.read_text()) if path.exists() else []):
-            latest[e["target"]] = e
+            latest[(e.get("protocol", "tls"), e["target"])] = e
         return list(latest.values())
 
     # ------------------------------------------------------------------ Planner
@@ -347,8 +402,9 @@ class AuditSession:
         """
         comp = self._finding(finding_id)
         p = A.props(comp)
-        if p.get("pqc:source", "").startswith(("aws_kms", "k8s")):
-            raise ToolError("Cloud/K8s findings are remediated by key rotation, not code; document them in the plan.")
+        if p.get("pqc:source", "").startswith(NON_CODE_SOURCES):
+            raise ToolError("Cloud/K8s/live-endpoint findings are remediated by rotation or infrastructure changes, "
+                            "not by editing this file; fix the config in the repo if one exists, else document it.")
         if self._status(finding_id) == "fixed":
             raise ToolError(f"{finding_id} is already fixed.")
         if self._status(finding_id) == "gave_up":
@@ -434,7 +490,7 @@ class AuditSession:
             self.discover()
         before = self._cbom()
         after_findings, _ = scan_repository(self.workspace)
-        cloud = [c for c in before["components"] if A.props(c).get("pqc:source", "").startswith(("aws_kms", "k8s"))]
+        cloud = [c for c in before["components"] if A.props(c).get("pqc:source", "").startswith(NON_CODE_SOURCES)]
         after = build_cyclonedx_1_7_cbom(after_findings)
         after["components"] += cloud  # infrastructure findings are unchanged by code fixes
         (self.out / "cbom-after.json").write_text(json.dumps(after, indent=2))
@@ -456,6 +512,9 @@ class AuditSession:
                 patch_check = "applies cleanly" if chk.returncode == 0 else f"DOES NOT APPLY: {chk.stderr[-300:]}"
 
         self.write_plan(self.state.get("analyst_notes", ""))
+        from src.cbom.sarif import cbom_to_sarif
+        statuses = {c["bom-ref"]: self._status(c["bom-ref"]) for c in before["components"]}
+        (self.out / "findings.sarif").write_text(json.dumps(cbom_to_sarif(before, statuses), indent=2))
         self._trace({"tool": "finalize", "ok": True, "phase": "re-scan done, signing proof bundle"})
 
         engine = CryptoAgileEngine(self.state["policy_path"])
@@ -469,7 +528,10 @@ class AuditSession:
             "policy": {"kem": engine.kem_alg, "sig": engine.sig_alg, "hybrid": engine.hybrid},
             "readiness": A.readiness(before, after),
             "priority_counts_before": dict(Counter(A.props(c)["pqc:hndl-priority"] for c in before["components"])),
-            "endpoints": [{"target": e["target"], "verdict": e["verdict"]} for e in endpoints],
+            "mosca_at_risk_now": sum(1 for c in before["components"] if A.props(c).get("pqc:mosca") == "AT RISK NOW"),
+            "inventory_by_layer": dict(Counter(A.props(c)["pqc:source"].split(":")[0] for c in before["components"])),
+            "endpoints": [{"target": e["target"], "protocol": e.get("protocol", "tls"), "verdict": e["verdict"]}
+                          for e in endpoints],
             "surgeon": {
                 "verified_patches": len(self.state["fixes"]),
                 "rejected_attempts": len(self.state["rejected"]),

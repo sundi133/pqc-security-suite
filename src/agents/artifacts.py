@@ -23,7 +23,7 @@ REGULATORY = [
 ]
 ARTIFACT_FILES = [
     "cbom-before.json", "cbom-after.json", "coverage-ledger.json", "endpoint-transcripts.json",
-    "REMEDIATION-PLAN.md", "remediation.patch", "agent-trace.jsonl",
+    "REMEDIATION-PLAN.md", "remediation.patch", "agent-trace.jsonl", "findings.sarif",
 ]
 
 
@@ -87,7 +87,7 @@ def render_plan(cbom: dict, endpoints: list[dict], patches: list[dict], rejected
         evidence = f" — `{pr['pqc:evidence']}`" if pr.get("pqc:evidence") else ""
         buckets[prio].append(
             f"| `{ref}` | **{c['name']}** | `{pr.get('pqc:location')}`{evidence} | {pr.get('pqc:hndl-score')} | "
-            f"{pr.get('pqc:remediation')} | {status} |")
+            f"{pr.get('pqc:mosca', '')} | {pr.get('pqc:nist-ir-8547', '')} | {pr.get('pqc:remediation')} | {status} |")
 
     lines = [
         "# PQC Migration & Remediation Plan",
@@ -98,24 +98,45 @@ def render_plan(cbom: dict, endpoints: list[dict], patches: list[dict], rejected
         "",
         "Priorities are sequenced by Harvest-Now-Decrypt-Later (HNDL) risk: exposure × data lifetime, with "
         "key establishment / encryption ranked above signatures (signatures cannot be harvested today).",
+        "",
+        "**Mosca:** `AT RISK NOW` means data lifetime + migration time exceeds the time left before the planning "
+        f"CRQC year ({cbom.get('metadata', {}).get('properties', [{}])[0].get('value', '2035')}): traffic or data "
+        "captured today will still be sensitive when it can be decrypted.",
     ]
     for prio in PRIORITIES:
         lines += ["", f"## {PHASE_TITLES[prio]}"]
         if buckets[prio]:
-            lines += ["| ID | Algorithm | Location | HNDL | Remediation | Status |", "|---|---|---|---|---|---|", *buckets[prio]]
+            lines += ["| ID | Algorithm | Location | HNDL | Mosca | NIST IR 8547 | Remediation | Status |",
+                      "|---|---|---|---|---|---|---|---|", *buckets[prio]]
         else:
             lines.append("- None detected.")
 
     lines += ["", "## Live endpoint red-team findings"]
     if endpoints:
-        lines += ["| Target | Verdict | Negotiated group | Remediation |", "|---|---|---|---|"]
+        lines += ["| Target | Protocol | Verdict | Key exchange | PQ groups | Certificate / signing | Remediation |",
+                  "|---|---|---|---|---|---|---|"]
         for ep in endpoints:
-            grp = ep.get("pqc_probe", {}).get("negotiated_group", "NONE")
+            grp = ep.get("key_exchange") or ep.get("pqc_probe", {}).get("negotiated_group", "NONE")
             target = ep["target"] + (f" (origin {ep['origin']})" if ep.get("origin") else "")
-            lines.append(f"| `{target}` | `{ep['verdict']}` | `{grp}` | {ep['remediation']} |")
+            cert = ep.get("certificate") or {}
+            auth = (f"{cert['leaf_key']} / {cert.get('leaf_signature')}, expires {cert.get('leaf_expires')}"
+                    if cert.get("leaf_key") else ", ".join(ep.get("signing_key_types") or ep.get("host_key_algorithms", [])[:3]))
+            groups = ", ".join(ep.get("pq_groups_supported") or ep.get("pq_kex_offered") or []) or "none"
+            lines.append(f"| `{target}` | {ep.get('protocol', 'tls')} | `{ep['verdict']}` | `{grp}` | {groups} | "
+                         f"{auth or 'n/a'} | {ep['remediation']} |")
     else:
         lines.append("- No endpoints probed.")
 
+    outbound = (ledger or {}).get("outbound_endpoints") or {}
+    probed = {ep["target"].rsplit(":", 1)[0].strip("[]") for ep in endpoints}
+    if outbound:
+        lines += ["", "## Outbound dependencies (crypto supply chain)",
+                  "Endpoints this code connects to. Their key exchange protects your data in transit too: a classical "
+                  "far end makes the session harvestable however well your own edge is configured.",
+                  "| Host | Schemes | Referenced at | Probed |", "|---|---|---|---|"]
+        for host, info in list(outbound.items())[:40]:
+            lines.append(f"| `{host}` | {', '.join(info['schemes'])} | {', '.join(f'`{x}`' for x in info['locations'])} "
+                         f"| {'yes' if host in probed else 'no'} |")
     if ledger:
         ns = ledger.get("not_scanned", {})
         lines += [
@@ -214,6 +235,9 @@ def render_executive_report(bundle: dict, endpoints: list[dict]) -> str:
         f"- **HNDL risk reduction:** **{r['risk_reduction_pct']}%** (risk-weighted)",
         f"- **Compliant share of inventory:** {r['compliant_pct_before']}% → {r['compliant_pct_after']}%",
         f"- **Priority breakdown (before):** " + ", ".join(f"{k}: {v}" for k, v in prio.items()),
+        f"- **Already at risk (Mosca):** {bundle.get('mosca_at_risk_now', 'n/a')} assets carry data that outlives "
+        "the quantum horizon",
+        f"- **Inventory by layer:** " + ", ".join(f"{k}: {v}" for k, v in bundle.get("inventory_by_layer", {}).items()),
         f"- **Verified fixes:** {sur['verified_patches']} (rejected attempts: {sur['rejected_attempts']}); "
         f"sandbox isolation: `{', '.join(sur['isolation_modes']) or 'n/a'}`",
         f"- **Endpoints probed:** {len(endpoints)}",
@@ -221,7 +245,8 @@ def render_executive_report(bundle: dict, endpoints: list[dict]) -> str:
         "## Endpoints",
     ]
     if endpoints:
-        lines += ["| Target | Verdict |", "|---|---|"] + [f"| `{e['target']}` | `{e['verdict']}` |" for e in endpoints]
+        lines += ["| Target | Protocol | Verdict |", "|---|---|---|"] + [
+            f"| `{e['target']}` | {e.get('protocol', 'tls')} | `{e['verdict']}` |" for e in endpoints]
     else:
         lines.append("- None.")
     cov = bundle["coverage"]
