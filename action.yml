@@ -1,0 +1,90 @@
+name: "PQC Security Suite"
+description: >-
+  Post-quantum cryptography scan: CycloneDX 1.7 CBOM, SARIF for code scanning, and a gate that fails
+  only on NEW quantum-vulnerable crypto (HNDL priority), with NIST IR 8547 / CNSA 2.0 deadlines per finding.
+author: sundi133
+branding:
+  icon: shield
+  color: purple
+
+inputs:
+  path:
+    description: Directory to scan, relative to the workspace.
+    default: "."
+  fail-on:
+    description: "Fail on findings at or above: none | P0-CRITICAL | P1-HIGH | P2-MEDIUM | P3-LOW"
+    default: "P0-CRITICAL"
+  baseline:
+    description: >-
+      Path to a previous CBOM (e.g. from the default branch). Only findings missing from it count
+      toward fail-on. Leave empty to gate on every finding.
+    default: ""
+  upload-sarif:
+    description: "Upload SARIF to GitHub code scanning (needs the security-events: write permission)."
+    default: "true"
+  image:
+    description: Scanner image.
+    default: "ghcr.io/sundi133/pqc-security-suite:latest"
+
+outputs:
+  cbom:
+    description: Path of the CycloneDX CBOM.
+    value: ${{ steps.scan.outputs.cbom }}
+  sarif:
+    description: Path of the SARIF report.
+    value: ${{ steps.scan.outputs.sarif }}
+  vulnerable:
+    description: Number of quantum-vulnerable assets found.
+    value: ${{ steps.scan.outputs.vulnerable }}
+
+runs:
+  using: composite
+  steps:
+    - name: Scan for quantum-vulnerable cryptography
+      id: scan
+      shell: bash
+      env:
+        PQC_PATH: ${{ inputs.path }}
+        PQC_FAIL_ON: ${{ inputs.fail-on }}
+        PQC_BASELINE: ${{ inputs.baseline }}
+        PQC_IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        out="${RUNNER_TEMP}/pqc"
+        mkdir -p "$out"
+        base_args=()
+        if [ -n "$PQC_BASELINE" ]; then
+          cp "$GITHUB_WORKSPACE/$PQC_BASELINE" "$out/baseline.json"
+          base_args=(--baseline /out/baseline.json)
+        fi
+        set +e
+        docker run --rm --user "$(id -u):$(id -g)" --network none \
+          -v "$GITHUB_WORKSPACE/$PQC_PATH:/scan:ro" -v "$out:/out" \
+          "$PQC_IMAGE" python -m src.cbom /scan \
+            --out /out/cbom.json --sarif /out/pqc.sarif --ledger /out/coverage-ledger.json \
+            --fail-on "$PQC_FAIL_ON" "${base_args[@]}"
+        rc=$?
+        set -e
+        vulnerable=$(python3 -c "import json,sys; c=json.load(open(sys.argv[1])); print(sum(1 for x in c['components'] if x['cryptoProperties']['algorithmProperties']['nistQuantumSecurityLevel']==0))" "$out/cbom.json")
+        {
+          echo "cbom=$out/cbom.json"
+          echo "sarif=$out/pqc.sarif"
+          echo "vulnerable=$vulnerable"
+          echo "rc=$rc"
+        } >> "$GITHUB_OUTPUT"
+        echo "### PQC scan: $vulnerable quantum-vulnerable assets" >> "$GITHUB_STEP_SUMMARY"
+        if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+
+    - name: Upload SARIF to code scanning
+      if: ${{ inputs.upload-sarif == 'true' && always() }}
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif }}
+        category: pqc-security-suite
+
+    - name: Enforce PQC gate
+      if: ${{ steps.scan.outputs.rc == '1' }}
+      shell: bash
+      run: |
+        echo "::error::New quantum-vulnerable cryptography at or above ${{ inputs.fail-on }} (see code scanning alerts)"
+        exit 1

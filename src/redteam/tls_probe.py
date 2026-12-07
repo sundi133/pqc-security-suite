@@ -2,6 +2,12 @@
 
 Uses the system `openssl s_client` (OpenSSL >= 3.5 ships X25519MLKEM768) so results
 match what real clients negotiate. Every probe keeps its raw transcript for the audit pack.
+
+Beyond the hybrid-vs-classical verdict, a deep probe also records:
+  * every post-quantum group the server accepts (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024)
+  * whether the server is stuck on TLS 1.2 (which cannot carry ML-KEM key shares at all)
+  * the presented certificate chain: key and signature algorithms, expiry, ML-DSA detection
+  * STARTTLS services (SMTP, IMAP, LDAP, Postgres, MySQL, ...) via `openssl s_client -starttls`
 """
 import re
 import subprocess
@@ -9,17 +15,26 @@ from datetime import datetime, timezone
 
 PQC_GROUP = "X25519MLKEM768"
 CLASSICAL_GROUP = "X25519"
+EXTRA_PQ_GROUPS = ("SecP256r1MLKEM768", "SecP384r1MLKEM1024")
 _TRANSCRIPT_LIMIT = 6000
+_PEM_CERT = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
+# FIPS 204 ML-DSA and FIPS 205 SLH-DSA public-key OIDs (NIST CSOR 2.16.840.1.101.3.4.3.x)
+PQ_SIG_OIDS = {"2.16.840.1.101.3.4.3.17": "ML-DSA-44", "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+               "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+               **{f"2.16.840.1.101.3.4.3.{n}": "SLH-DSA" for n in range(20, 32)}}
 
 
-def _run_openssl_probe(host: str, port: int, group: str, timeout: int = 8, servername: str | None = None) -> dict:
-    cmd = [
-        "openssl", "s_client",
-        "-connect", f"{host}:{port}",
-        "-servername", servername or host,
-        "-groups", group,
-        "-tls1_3",
-    ]
+def _run_openssl_probe(host: str, port: int, group: str | None, timeout: int = 8, servername: str | None = None,
+                       starttls: str | None = None, tls_version: str = "-tls1_3", showcerts: bool = False) -> dict:
+    connect = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    cmd = ["openssl", "s_client", "-connect", connect, "-servername", servername or host]
+    if group:
+        cmd += ["-groups", group]
+    cmd.append(tls_version)
+    if starttls:
+        cmd += ["-starttls", starttls]
+    if showcerts:
+        cmd.append("-showcerts")
     started = datetime.now(timezone.utc).isoformat()
     try:
         proc = subprocess.run(cmd, input="Q\n", text=True, capture_output=True, timeout=timeout)
@@ -31,8 +46,8 @@ def _run_openssl_probe(host: str, port: int, group: str, timeout: int = 8, serve
         negotiated = group_match.group(1).strip() if group_match else "NONE"
         if negotiated == "<NULL>":
             negotiated = "NONE"
-        return {
-            "group_offered": group,
+        res = {
+            "group_offered": group or "default",
             "connected": proc.returncode == 0 and bool(cipher_match),
             "negotiated_group": negotiated,
             "cipher": cipher_match.group(1).strip() if cipher_match else "NONE",
@@ -41,6 +56,12 @@ def _run_openssl_probe(host: str, port: int, group: str, timeout: int = 8, serve
             "command": " ".join(cmd),
             "transcript": out[-_TRANSCRIPT_LIMIT:],
         }
+        proto = re.search(r"Protocol\s*:\s*(TLSv[\d.]+)|New, (TLSv[\d.]+),", out)
+        if proto:
+            res["protocol"] = proto.group(1) or proto.group(2)
+        if showcerts:
+            res["certificates_pem"] = _PEM_CERT.findall(out)
+        return res
     except subprocess.TimeoutExpired as exc:
         partial = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode(errors="replace")
         return {"group_offered": group, "connected": False, "negotiated_group": "NONE", "cipher": "NONE",
@@ -66,16 +87,80 @@ def _split_hostport(value: str, default_port: int) -> tuple[str, int]:
     return value, default_port
 
 
+def analyze_chain(pems: list[str]) -> list[dict]:
+    """Key/signature algorithm, validity and PQC status of each presented certificate (leaf first)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
+
+    chain = []
+    for pos, pem in enumerate(pems):
+        try:
+            cert = x509.load_pem_x509_certificate(pem.encode())
+        except ValueError:
+            chain.append({"position": pos, "error": "unparseable certificate"})
+            continue
+        key_oid = cert.public_key_algorithm_oid.dotted_string
+        key_alg = PQ_SIG_OIDS.get(key_oid)
+        if key_alg is None:
+            try:
+                key = cert.public_key()
+                if isinstance(key, rsa.RSAPublicKey):
+                    key_alg = f"RSA-{key.key_size}"
+                elif isinstance(key, ec.EllipticCurvePublicKey):
+                    key_alg = f"ECDSA-{key.curve.name}"
+                elif type(key).__name__.endswith("DSAPublicKey"):
+                    key_alg = f"DSA-{key.key_size}"
+                elif isinstance(key, ed25519.Ed25519PublicKey | ed448.Ed448PublicKey):
+                    key_alg = type(key).__name__.replace("PublicKey", "").lstrip("_")
+            except Exception:  # noqa: BLE001 - unknown key types are reported by OID
+                pass
+        key_alg = key_alg or f"OID:{key_oid}"
+        sig_oid = cert.signature_algorithm_oid
+        sig_alg = PQ_SIG_OIDS.get(sig_oid.dotted_string) or getattr(sig_oid, "_name", sig_oid.dotted_string)
+        not_after = cert.not_valid_after_utc
+        cn = cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+        chain.append({
+            "position": pos,
+            "role": "leaf" if pos == 0 else ("root" if cert.subject == cert.issuer else "intermediate"),
+            "subject": (cn[0].value if cn else cert.subject.rfc4514_string())[:120],
+            "key_algorithm": key_alg,
+            "signature_algorithm": sig_alg,
+            "not_after": not_after.date().isoformat(),
+            "quantum_vulnerable": not key_alg.startswith(("ML-DSA", "SLH-DSA")),
+            "valid_past_2030": not_after.year >= 2030,
+        })
+    return chain
+
+
+def _chain_summary(chain: list[dict]) -> dict:
+    ok = [c for c in chain if "error" not in c]
+    if not ok:
+        return {}
+    leaf = ok[0]
+    return {
+        "leaf_key": leaf["key_algorithm"],
+        "leaf_signature": leaf["signature_algorithm"],
+        "leaf_expires": leaf["not_after"],
+        "pq_certificate": not leaf["quantum_vulnerable"],
+        "classical_cas": sorted({c["key_algorithm"] for c in ok[1:] if c["quantum_vulnerable"]}),
+        "longest_lived_classical": max((c["not_after"] for c in ok if c["quantum_vulnerable"]), default=None),
+    }
+
+
 def probe_endpoint_pqc(host: str, port: int = 443, origin: str | None = None,
-                       include_transcripts: bool = False) -> dict:
+                       include_transcripts: bool = False, starttls: str | None = None, deep: bool = True) -> dict:
     """
     Probe host:port for hybrid PQC TLS. If `origin` ("ip-or-host[:port]") is given, the
     origin server behind a CDN / load balancer is probed with the same SNI to detect an
     ORIGIN_GAP: PQC terminates at the edge but the edge-to-origin hop is classical
-    (still harvestable).
+    (still harvestable). `starttls` is an `openssl s_client -starttls` protocol (smtp, imap,
+    ldap, postgres, mysql, ...). `deep` adds the extra PQ groups, TLS 1.2 and chain checks.
     """
-    pqc_res = _run_openssl_probe(host, port, PQC_GROUP)
-    classical_res = _run_openssl_probe(host, port, CLASSICAL_GROUP)
+    pqc_res = _run_openssl_probe(host, port, PQC_GROUP, starttls=starttls, showcerts=deep)
+    classical_res = _run_openssl_probe(host, port, CLASSICAL_GROUP, starttls=starttls, showcerts=deep)
+    tls12_res = None
+    if deep and not pqc_res["connected"] and not classical_res["connected"] and not pqc_res["timeout"]:
+        tls12_res = _run_openssl_probe(host, port, None, starttls=starttls, tls_version="-tls1_2", showcerts=True)
 
     if _is_pqc(pqc_res):
         verdict = "PQC_HYBRID_READY"
@@ -88,21 +173,44 @@ def probe_endpoint_pqc(host: str, port: int = 443, origin: str | None = None,
     elif classical_res["connected"]:
         verdict = "CLASSICAL_ONLY_FALLBACK"
         remediation = "Endpoint does not negotiate X25519MLKEM768. Upgrade TLS stack/policy (OpenSSL 3.5+, AWS PQ policy)."
+    elif tls12_res and tls12_res["connected"]:
+        verdict = "TLS12_ONLY_NO_PQC"
+        remediation = ("Endpoint only speaks TLS 1.2, which cannot carry ML-KEM key shares. Enable TLS 1.3 first, "
+                       "then the X25519MLKEM768 group.")
     else:
         verdict = "TLS13_UNSUPPORTED_OR_UNREACHABLE"
         remediation = "Verify endpoint reachability and enforce TLS 1.3 minimum."
 
+    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     result = {
-        "target": f"{host}:{port}",
+        "target": target,
+        "protocol": f"starttls-{starttls}" if starttls else "tls",
         "verdict": verdict,
+        "key_exchange": pqc_res["negotiated_group"] if _is_pqc(pqc_res) else classical_res["negotiated_group"],
         "pqc_probe": pqc_res,
         "classical_probe": classical_res,
         "remediation": remediation,
     }
+    if tls12_res:
+        result["tls12_probe"] = tls12_res
+    if deep and (pqc_res["connected"] or classical_res["connected"]):
+        result["pq_groups_supported"] = [PQC_GROUP] if _is_pqc(pqc_res) else []
+        for g in EXTRA_PQ_GROUPS:
+            r = _run_openssl_probe(host, port, g, starttls=starttls)
+            if _is_pqc(r):
+                result["pq_groups_supported"].append(g)
+    pems = next((r.get("certificates_pem") for r in (pqc_res, classical_res, tls12_res or {})
+                 if r.get("certificates_pem")), None)
+    if pems:
+        result["certificate_chain"] = analyze_chain(pems)
+        result["certificate"] = _chain_summary(result["certificate_chain"])
+        if result["certificate"].get("pq_certificate") is False and verdict == "PQC_HYBRID_READY":
+            result["remediation"] += (" Key exchange is quantum-safe; the certificate chain still uses classical "
+                                      "signatures (forgeable only once a CRQC exists, so lower urgency).")
 
     if origin:
         o_host, o_port = _split_hostport(origin, port)
-        origin_res = _run_openssl_probe(o_host, o_port, PQC_GROUP, servername=host)
+        origin_res = _run_openssl_probe(o_host, o_port, PQC_GROUP, servername=host, starttls=starttls)
         result["origin"] = f"{o_host}:{o_port}"
         result["origin_probe"] = origin_res
         if verdict == "PQC_HYBRID_READY" and not _is_pqc(origin_res):
@@ -112,21 +220,43 @@ def probe_endpoint_pqc(host: str, port: int = 443, origin: str | None = None,
                 "origin is still harvest-now-decrypt-later exposed. Enable hybrid groups on the origin "
                 "listener and on the edge-to-origin connection.")
 
-    if not include_transcripts:
-        for key in ("pqc_probe", "classical_probe", "origin_probe"):
-            if key in result:
+    for key in ("pqc_probe", "classical_probe", "origin_probe", "tls12_probe"):
+        if key in result:
+            result[key].pop("certificates_pem", None)
+            if not include_transcripts:
                 result[key] = {k: v for k, v in result[key].items() if k not in ("transcript", "command")}
     return result
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
     import argparse
     import json
 
-    parser = argparse.ArgumentParser(description="Probe a TLS endpoint for hybrid PQC (X25519MLKEM768) support.")
-    parser.add_argument("host")
-    parser.add_argument("--port", type=int, default=443)
+    from src.redteam.targets import TargetError, parse_target
+
+    parser = argparse.ArgumentParser(
+        prog="python -m src.redteam.tls_probe",
+        description="Probe an endpoint for post-quantum key exchange. TARGET may be a host, host:port or URL "
+                    "(https://, smtp://, imap://, ldap://, postgres://, ssh://, ...).")
+    parser.add_argument("target")
+    parser.add_argument("--port", type=int, default=None, help="Override the port")
     parser.add_argument("--origin", help="Origin server behind the CDN/LB, as host-or-ip[:port]")
     parser.add_argument("--transcripts", action="store_true", help="Include raw openssl transcripts")
-    args = parser.parse_args()
-    print(json.dumps(probe_endpoint_pqc(args.host, args.port, args.origin, args.transcripts), indent=2))
+    parser.add_argument("--quick", action="store_true", help="Skip extra PQ groups, TLS 1.2 and chain checks")
+    args = parser.parse_args(argv)
+    try:
+        t = parse_target(args.target)
+    except TargetError as exc:
+        parser.error(str(exc))
+    port = args.port or t.port
+    if t.protocol == "ssh":
+        from src.redteam.ssh_probe import probe_ssh_kex
+        res = probe_ssh_kex(t.host, port, include_transcripts=args.transcripts)
+    else:
+        res = probe_endpoint_pqc(t.host, port, args.origin, args.transcripts, starttls=t.starttls, deep=not args.quick)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

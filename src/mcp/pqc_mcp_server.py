@@ -30,16 +30,19 @@ def _call(output_dir: str, tool: str, **kwargs) -> str:
 @mcp.tool()
 def start_audit(repo_path: str, output_dir: str, allowed_hosts: list[str] | None = None,
                 test_cmd: str | None = None, aws_regions: list[str] | None = None,
-                k8s_namespaces: list[str] | None = None) -> str:
-    """Create an audit session. allowed_hosts is the ONLY set of endpoints that may be probed.
+                k8s_namespaces: list[str] | None = None, probe_discovered_hosts: bool = False) -> str:
+    """Create an audit session. allowed_hosts is the ONLY set of endpoints that may be probed: hosts, host:port or
+    URLs (https://, smtp://, imap://, ldap://, postgres://, ssh://, oidc://) and *.domain wildcards.
     test_cmd verifies fixes (auto-detected if omitted). The repo itself is never modified."""
     try:
         s = AuditSession.create(repo_path, output_dir, allowed_hosts=allowed_hosts, test_cmd=test_cmd,
-                                aws_regions=aws_regions, k8s_namespaces=k8s_namespaces)
+                                aws_regions=aws_regions, k8s_namespaces=k8s_namespaces,
+                                probe_discovered_hosts=probe_discovered_hosts)
     except ToolError as exc:
         return json.dumps({"error": str(exc)})
     return json.dumps({"output_dir": str(s.out), "run_id": s.state["run_id"], "test_cmd": s.state["test_cmd"],
-                       "allowed_hosts": s.state["allowed_hosts"], "next": "call discover"})
+                       "allowed_hosts": s.state["allowed_hosts"],
+                       "targets": [t["canonical"] for t in s.state["targets"]], "next": "call discover"})
 
 
 @mcp.tool()
@@ -67,8 +70,9 @@ def search_repo(output_dir: str, pattern: str, path_glob: str = "") -> str:
 
 
 @mcp.tool()
-def probe_endpoint(output_dir: str, host: str, port: int = 443, origin: str = "") -> str:
-    """RED-TEAMER: probe an in-scope endpoint for X25519MLKEM768, MTU drops and origin gaps; logs transcripts."""
+def probe_endpoint(output_dir: str, host: str, port: int = 0, origin: str = "") -> str:
+    """RED-TEAMER: probe an in-scope target (host, host:port or URL: https/smtp/imap/ldap/postgres/ssh/oidc) for
+    post-quantum key exchange, PQ groups, certificate chain, SSH KEX or IdP signing keys; logs transcripts."""
     return _call(output_dir, "probe_endpoint", host=host, port=port, origin=origin)
 
 

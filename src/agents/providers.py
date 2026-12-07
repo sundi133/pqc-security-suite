@@ -295,12 +295,18 @@ class OpenRouterAgent:
         self.provider_prefs = {"require_parameters": True,
                                "data_collection": "allow" if allow_data_collection else "deny"}
 
-    def run(self, system: str, prompt: str, tools: list[Callable], is_done: Callable[[], bool],
-            log: Callable[[str], None] = lambda m: None) -> dict:
+    def _client(self):
         from openai import OpenAI
 
-        client = self.client or OpenAI(base_url=self.BASE_URL, api_key=os.environ["OPENROUTER_API_KEY"],
-                                       max_retries=5, default_headers={"X-Title": "pqc-security-suite"})
+        return OpenAI(base_url=self.BASE_URL, api_key=os.environ["OPENROUTER_API_KEY"],
+                      max_retries=5, default_headers={"X-Title": "pqc-security-suite"})
+
+    def _extra_body(self) -> dict | None:
+        return {"provider": self.provider_prefs}
+
+    def run(self, system: str, prompt: str, tools: list[Callable], is_done: Callable[[], bool],
+            log: Callable[[str], None] = lambda m: None) -> dict:
+        client = self.client or self._client()
         by_name = {t.__name__: t for t in tools}
         spec_list = tool_specs(tools)
         specs = {s["name"]: s for s in spec_list}
@@ -309,13 +315,14 @@ class OpenRouterAgent:
         calls_made, nudged, final_text, step = 0, False, "", 0
 
         for step in range(1, self.max_steps + 1):
+            extra = self._extra_body()
             resp = client.chat.completions.create(
                 model=self.model, messages=messages, tools=tool_defs, tool_choice="auto",
                 temperature=self.temperature, max_tokens=self.max_tokens,
-                extra_body={"provider": self.provider_prefs},
+                **({"extra_body": extra} if extra else {}),
             )
             if not resp.choices:
-                raise RuntimeError(f"OpenRouter returned no choices: {getattr(resp, 'error', None) or resp}")
+                raise RuntimeError(f"{self.provider} returned no choices: {getattr(resp, 'error', None) or resp}")
             choice = resp.choices[0]
             msg = choice.message
             calls = msg.tool_calls or []
@@ -354,6 +361,36 @@ class OpenRouterAgent:
         return {"steps": step, "tool_calls": calls_made, "final_text": final_text}
 
 
+# --------------------------------------------------------------------------- self-hosted (air-gapped)
+class SelfHostedAgent(OpenRouterAgent):
+    """Any OpenAI-compatible server you run yourself: vLLM, Ollama, LM Studio, TGI, llama.cpp server,
+    LiteLLM proxy, or an Azure OpenAI / private gateway. Source code never leaves your network.
+
+    base_url: PQC_LLM_BASE_URL (e.g. http://vllm.internal:8000/v1, http://localhost:11434/v1)
+    api key:  PQC_LLM_API_KEY (optional; most local servers ignore it)
+    The model must support tool / function calling (e.g. Qwen3-Coder, GLM, Llama 3.3+, gpt-oss).
+    """
+
+    provider = "self-hosted"
+    default_model = None
+
+    def __init__(self, model: str | None = None, client=None, max_steps: int = 80, max_tokens: int = 16000,
+                 temperature: float = 0.1, base_url: str | None = None):
+        super().__init__(model=model, client=client, max_steps=max_steps, max_tokens=max_tokens, temperature=temperature)
+        self.base_url = base_url or os.environ.get("PQC_LLM_BASE_URL", "")
+        if not self.model:
+            raise ValueError("--model is required for the self-hosted provider (the name your server serves)")
+
+    def _client(self):
+        from openai import OpenAI
+
+        return OpenAI(base_url=self.base_url, api_key=os.environ.get("PQC_LLM_API_KEY") or "not-needed",
+                      max_retries=3, timeout=600)
+
+    def _extra_body(self) -> dict | None:
+        return None
+
+
 # --------------------------------------------------------------------------- scripted (tests / dry runs)
 class ScriptedAgent:
     """Deterministic agent for tests and dry runs: replays a list of (tool, args)."""
@@ -373,7 +410,8 @@ class ScriptedAgent:
         return {"steps": len(self.script), "tool_calls": len(self.script), "final_text": "script done", "results": results}
 
 
-PROVIDERS = {"gemini": GeminiAgent, "claude": ClaudeAgent, "openrouter": OpenRouterAgent}
+PROVIDERS = {"gemini": GeminiAgent, "claude": ClaudeAgent, "openrouter": OpenRouterAgent,
+             "self-hosted": SelfHostedAgent}
 
 
 def credentials_problem(provider: str) -> str | None:
@@ -393,4 +431,7 @@ def credentials_problem(provider: str) -> str | None:
         return "Set ANTHROPIC_API_KEY (or log in with `ant auth login`)."
     if provider == "openrouter":
         return None if env.get("OPENROUTER_API_KEY") else "Set OPENROUTER_API_KEY."
+    if provider == "self-hosted":
+        return None if env.get("PQC_LLM_BASE_URL") else \
+            "Set PQC_LLM_BASE_URL (or --llm-base-url) to your OpenAI-compatible server, e.g. http://vllm:8000/v1."
     return f"Unknown provider {provider!r}; choose one of {sorted(PROVIDERS)}."

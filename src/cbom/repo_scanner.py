@@ -11,8 +11,9 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.cbom import outbound
 from src.cbom.ast_scanner import CryptoFinding, scan_python_source
-from src.cbom.polyglot_scanner import classify, scan_file
+from src.cbom.polyglot_scanner import classify, scan_file, scan_python_pq
 
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "vendor", "third_party", ".venv", "venv", "env",
@@ -42,7 +43,8 @@ def iter_repo_files(root: Path, extra_skip: set[Path] | None = None):
 def scan_file_any(path: Path, rel: str) -> tuple[str | None, list[CryptoFinding]]:
     """Scan a single file with whichever detector covers it (Python AST or polyglot)."""
     if path.suffix.lower() == ".py":
-        return "python", scan_python_source(path.read_text(encoding="utf-8"), rel)
+        text = path.read_text(encoding="utf-8")
+        return "python", scan_python_source(text, rel) + scan_python_pq(text, rel)
     return scan_file(path, rel)
 
 
@@ -55,6 +57,7 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
     too_large: list[str] = []
     errors: list[dict] = []
     files_seen = 0
+    outbound_hits: list[dict] = []
 
     for item, rel in iter_repo_files(root, extra_skip):
         if item == "dir-skip":
@@ -64,6 +67,11 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
         if path.is_symlink() or not path.is_file():
             continue
         files_seen += 1
+        if outbound.is_outbound_candidate(path, rel) and path.stat().st_size <= MAX_FILE_BYTES:
+            try:
+                outbound_hits += outbound.scan_outbound(path.read_text(encoding="utf-8", errors="ignore"), rel)
+            except OSError:
+                pass
         lang = classify(path)
         if lang is None:
             unsupported[path.suffix.lower() or "<none>"] += 1
@@ -97,7 +105,10 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
             "jvm/go/javascript/csharp/rust/c-cpp": "targeted regex rules with matched-line evidence",
             "config": "nginx/OpenSSL/HAProxy TLS groups & protocols, Terraform/CloudFormation KMS & ELB, cert-manager",
             "certificate": "X.509 / PEM / DER public-key algorithm parsing",
+            "toolchain": "Go / Java versions and container base images that cannot do ML-KEM (OpenSSL < 3.5)",
+            "outbound": "URLs in code/config: endpoints this code connects to (probe with operator opt-in)",
         },
+        "outbound_endpoints": outbound.summarize(outbound_hits),
         "scanners": {"code": {"status": "ok", "findings": len(findings)}},
         "known_limitations": [
             "Regex detectors find direct API use; crypto chosen via runtime config or wrappers may be missed.",

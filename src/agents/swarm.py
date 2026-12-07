@@ -29,6 +29,7 @@ from src.agents.providers import (  # noqa: F401 - re-exported for callers and t
     GeminiAgent,
     OpenRouterAgent,
     ScriptedAgent,
+    SelfHostedAgent,
     credentials_problem,
 )
 from src.agents.session import AuditSession, ToolError
@@ -38,8 +39,13 @@ SYSTEM_PROMPT = """You are an autonomous Post-Quantum Cryptography (PQC) migrati
 repository. You play six roles in order and you must keep going until the audit is finalized.
 
 1. CARTOGRAPHER — call `discover` once, then `list_findings` (highest HNDL risk first). Check coverage gaps.
-2. RED-TEAMER — call `probe_endpoint` for every in-scope host you were given (only those; others are refused).
-   Verdicts: PQC_HYBRID_READY, CLASSICAL_ONLY_FALLBACK, MTU_FRAGMENTATION_DROP, ORIGIN_GAP, TLS13_UNSUPPORTED_OR_UNREACHABLE.
+2. RED-TEAMER — call `probe_endpoint` once for every in-scope target you were given, passing the target string
+   exactly as listed (it carries the protocol and port; others are refused). Hosts under a wildcard scope may be
+   probed when the code or configs reveal them. Live results join the CBOM as findings (ids `ep-...`).
+   TLS: PQC_HYBRID_READY, CLASSICAL_ONLY_FALLBACK, TLS12_ONLY_NO_PQC, MTU_FRAGMENTATION_DROP, ORIGIN_GAP,
+   TLS13_UNSUPPORTED_OR_UNREACHABLE (plus supported PQ groups and the certificate chain).
+   SSH: SSH_PQ_HYBRID_READY, SSH_PQ_NON_NIST, SSH_CLASSICAL_ONLY. Identity: IDP_PQ_SIGNING_AVAILABLE, IDP_CLASSICAL_SIGNING.
+   Correlate: if an endpoint is classical and the repo holds its TLS/SSH config, that config is a P0 fix.
 3. PLANNER — call `write_plan` with analyst_notes: your reasoning on sequencing (NIST IR 8547, CNSA 2.0,
    HNDL), false positives you spotted, and infra/config work that code fixes cannot cover.
 4. SURGEON — fix findings in priority order (P0 first). For each: `read_file` around the finding (use
@@ -69,8 +75,11 @@ def run_audit(repo: str, out_dir: str, hosts: list[str] | None = None, origins: 
                                          "model": getattr(agent, "model", "n/a")},
                                   **session_kwargs)
     tools = session_tools(lambda: session)
+    targets = [t["canonical"] for t in session.state.get("targets", [])]
+    wild = [h for h in session.state["allowed_hosts"] if h.startswith("*.")]
     prompt = (f"Run a full Plan -> Prove -> Report PQC audit of repository '{session.repo.name}'. "
-              f"In-scope endpoints: {', '.join(hosts or []) or 'none'}. "
+              f"In-scope endpoints: {', '.join(targets) or 'none'}"
+              + (f"; wildcard scope: {', '.join(wild)}" if wild else "") + ". "
               f"Sandbox test command: {session.state['test_cmd'] or 'none detected'}.")
 
     def is_done() -> bool:
@@ -104,7 +113,10 @@ def run_pqc_swarm(repo_path: str, target_host: str | None = None, model: str = "
 
 
 def build_agent(provider: str, model: str | None, max_steps: int, effort: str = "high",
-                claude_fallbacks: bool = True, openrouter_allow_data_collection: bool = False):
+                claude_fallbacks: bool = True, openrouter_allow_data_collection: bool = False,
+                llm_base_url: str | None = None):
+    if provider == "self-hosted":
+        return SelfHostedAgent(model=model, max_steps=max_steps, base_url=llm_base_url)
     if provider == "claude":
         return ClaudeAgent(model=model, max_steps=max_steps, effort=effort, fallbacks=claude_fallbacks)
     if provider == "openrouter":
@@ -116,7 +128,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m src.agents.swarm", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", required=True, help="Target repository (never modified)")
-    ap.add_argument("--host", action="append", default=[], help="In-scope TLS endpoint (repeatable)")
+    ap.add_argument("--host", action="append", default=[], metavar="TARGET",
+                    help="In-scope endpoint (repeatable): host, host:port or URL, e.g. https://api.example.com:8443, "
+                         "smtp://mail.example.com, ssh://bastion.example.com, oidc://login.example.com, *.example.com")
+    ap.add_argument("--targets-file", default=None,
+                    help="File with one in-scope target per line (# comments allowed)")
     ap.add_argument("--origin", action="append", default=[], metavar="HOST=ORIGIN[:PORT]",
                     help="Origin behind a CDN/LB for an in-scope host, to detect ORIGIN_GAP (repeatable)")
     ap.add_argument("--out", default=None, help="Audit pack directory (default: ./audit-pack-<timestamp>)")
@@ -131,6 +147,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="Disable Claude server-side refusal fallbacks")
     ap.add_argument("--openrouter-allow-data-collection", action="store_true",
                     help="Allow OpenRouter to route to providers that may retain prompts (default: deny)")
+    ap.add_argument("--llm-base-url", default=os.environ.get("PQC_LLM_BASE_URL"),
+                    help="self-hosted provider: OpenAI-compatible endpoint (vLLM, Ollama, LM Studio, LiteLLM, ...)")
+    ap.add_argument("--probe-discovered-hosts", action="store_true",
+                    help="Also allow probing hosts the code connects to (found during discovery). TLS/SSH handshakes "
+                         "only; use when you are authorized to test the outbound dependencies")
     ap.add_argument("--test-cmd", default=None, help="Command that verifies fixes (default: auto-detect)")
     ap.add_argument("--sandbox-image", default=None, help="Image with the repo's toolchain for fix verification")
     ap.add_argument("--no-docker", action="store_true", help="Force process isolation (not a security boundary)")
@@ -142,6 +163,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--policy", default="config/policy.yaml")
     args = ap.parse_args(argv)
 
+    if args.llm_base_url:
+        os.environ["PQC_LLM_BASE_URL"] = args.llm_base_url
+    if args.provider == "self-hosted" and not args.model:
+        ap.error("--model is required with --provider self-hosted")
     problem = credentials_problem(args.provider)
     if problem:
         print(f"error: {problem}", file=sys.stderr)
@@ -153,12 +178,18 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"--origin expects HOST=ORIGIN[:PORT], got {o!r}")
         origins[host] = origin
     out = args.out or f"audit-pack-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    hosts = list(args.host)
+    if args.targets_file:
+        from src.redteam.targets import load_targets_file
+        hosts += load_targets_file(args.targets_file)
 
     try:
         res = run_audit(
-            args.repo, out, args.host, origins,
+            args.repo, out, hosts, origins,
             agent=build_agent(args.provider, args.model, args.max_steps, args.effort,
-                              not args.no_claude_fallbacks, args.openrouter_allow_data_collection),
+                              not args.no_claude_fallbacks, args.openrouter_allow_data_collection,
+                              args.llm_base_url),
+            probe_discovered_hosts=args.probe_discovered_hosts,
             log=lambda m: print(m, file=sys.stderr, flush=True),
             test_cmd=args.test_cmd, sandbox_image=args.sandbox_image, use_docker=not args.no_docker,
             allow_untested_fixes=args.allow_untested_fixes, aws_regions=args.aws_region,

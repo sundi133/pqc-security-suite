@@ -100,6 +100,31 @@ jobs:
             pqc-security-suite:latest python /tmp/run.py
           docker run --rm -v /tmp/e2e/out:/out pqc-security-suite:latest python -m src.agents.verify /out/pack/audit-pack.zip
 
+      - name: GitHub Action — CBOM + SARIF, gate off
+        id: pqc
+        uses: ./
+        with:
+          path: tests
+          fail-on: none
+          upload-sarif: "false"
+          image: pqc-security-suite:latest
+
+      - name: GitHub Action — gate must fail on vulnerable crypto
+        id: pqc_gate
+        continue-on-error: true
+        uses: ./
+        with:
+          path: tests
+          fail-on: P3-LOW
+          upload-sarif: "false"
+          image: pqc-security-suite:latest
+
+      - name: Check action outputs
+        run: |
+          test "${{ steps.pqc_gate.outcome }}" = "failure"
+          test "${{ steps.pqc.outputs.vulnerable }}" -gt 0
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1]))['runs'][0]['results']; assert r; print(len(r), 'SARIF results')" "${{ steps.pqc.outputs.sarif }}"
+
       # ---- Publish: push this platform's image by digest; the `publish` job stitches
       # ---- both digests into one multi-arch tag. Only runs after every test above passed.
       - name: Log in to GHCR

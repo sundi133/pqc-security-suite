@@ -8,9 +8,11 @@ Autonomous Post-Quantum Cryptography (PQC) security suite: AST/KMS/K8s CycloneDX
 
 ```
 [Cartographer] ──► cbom-before.json + coverage-ledger.json
-      │              Python AST + Java/Kotlin, Go, JS/TS, C#, Rust, C/C++, nginx/OpenSSL/HAProxy,
-      │              Terraform/CloudFormation, cert-manager, X.509/PEM certs, AWS KMS, K8s TLS secrets
-[Red-Teamer]   ──► endpoint-transcripts.json (X25519MLKEM768 / MTU drop / origin gap, raw openssl transcripts)
+      │              Python AST + Java/Kotlin, Go, JS/TS, C#, Rust, C/C++, nginx/OpenSSL/HAProxy/Envoy/Apache,
+      │              sshd_config, Terraform/CloudFormation, cert-manager, X.509/PEM certs, AWS KMS, K8s TLS secrets,
+      │              toolchain blockers (Go < 1.24, Java < 24, OpenSSL < 3.5 base images), outbound dependencies
+[Red-Teamer]   ──► endpoint-transcripts.json: TLS (all PQ groups, TLS 1.2-only, MTU drop, origin gap, cert chain),
+      │              STARTTLS (SMTP/IMAP/LDAP/Postgres/MySQL/...), SSH key exchange, OIDC/JWKS token-signing keys
       │
 [Planner]      ──► REMEDIATION-PLAN.md (P0–P3 sequenced by HNDL risk, NIST IR 8547 / CNSA 2.0 + analyst notes)
       │
@@ -18,7 +20,7 @@ Autonomous Post-Quantum Cryptography (PQC) security suite: AST/KMS/K8s CycloneDX
       │              each fix: sandboxed tests (--network none) + re-scan + automatic rollback on failure
 [Prover]       ──► ML-DSA-65 signed proof-bundle.json + cbom-after.json (real re-scan of the fixed tree)
       │
-[Reporter]     ──► EXECUTIVE-REPORT.md + audit-pack.zip  (verify: python -m src.agents.verify)
+[Reporter]     ──► EXECUTIVE-REPORT.md + findings.sarif + audit-pack.zip  (verify: python -m src.agents.verify)
 ```
 
 An LLM drives the investigation and writes the fixes: **Gemini** (default), **Claude** (`--provider claude`),
@@ -35,6 +37,25 @@ code, not in the prompt, so they are identical whichever model you pick:**
 | Before/after can't be self-reported | `cbom-after.json` is produced by re-scanning the remediated tree, never by the model |
 | Tamper-evident audit trail | Every tool call is logged to `agent-trace.jsonl`; all artifacts are hashed into an ML-DSA-65 signed proof bundle |
 | A model failure still yields an audit | If the model stops early, errors or runs out of steps, the runner finalizes and signs anyway |
+
+### Beyond what a network appliance can see
+
+Inline TLS inspection (SASE / NGFW) can tell you which sessions were classical. It cannot tell you *why*, fix
+it, or see crypto that never crosses the inspection point. This suite covers the layers around the wire:
+
+| Capability | What you get |
+|---|---|
+| **One inventory across layers** | Code, configs, certificates, toolchains, cloud KMS, K8s secrets **and** live endpoints in a single CycloneDX 1.7 CBOM; live probe results become findings (`ep-…`) next to the code that causes them |
+| **Root cause, not symptom** | A classical handshake is traced to the `ssl_ecdh_curve`, `CurvePreferences`, `KexAlgorithms`, ELB policy, JDK version or base image that forces it |
+| **Capability blockers** | Go < 1.24, Java < 24 and OpenSSL < 3.5 base images (Debian ≤ 12, Ubuntu ≤ 24.04, Alpine < 3.22, UBI ≤ 9) are flagged: they must be upgraded before any PQC change can work |
+| **Every protocol, not just HTTPS** | TLS on any port, STARTTLS (SMTP, IMAP, POP3, LDAP, FTP, Postgres, MySQL, XMPP), SSH key exchange (no login needed), identity-provider token signing (OIDC discovery + JWKS) |
+| **Deep TLS** | All accepted PQ groups (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024), TLS 1.2-only detection, MTU/fragmentation drops, CDN-to-origin gaps, and the full certificate chain (key/signature algorithms, ML-DSA detection, CAs that outlive 2030) |
+| **Crypto supply chain** | Third-party endpoints your code calls are extracted from source; with `--probe-discovered-hosts` the agent checks whether they are PQC-ready |
+| **Already-migrated assets count** | ML-KEM / ML-DSA / SLH-DSA usage (liboqs, Go `crypto/mlkem`, JDK `KEM`, hybrid TLS configs) is inventoried as quantum-safe, so readiness % is real |
+| **Time, not just severity** | Each asset carries Mosca's inequality (`AT RISK NOW` when data lifetime + migration time outlasts the quantum horizon, `PQC_CRQC_YEAR`, default 2035), NIST IR 8547 and CNSA 2.0 deadlines |
+| **Verified fixes** | The agent writes patches that must pass the project's own tests in a `--network none` sandbox and a re-scan, signed with ML-DSA-65 |
+| **Shift left** | SARIF for code scanning, a baseline gate that fails only on *new* vulnerable crypto, and a GitHub Action |
+| **Air-gapped** | Run the agent on your own model (vLLM, Ollama, LM Studio, LiteLLM, Azure OpenAI) so source never leaves the network |
 
 ### Components
 - **Versioned Ciphertext Envelopes (`src/agility/envelopes.py`)**: Decrypts legacy RSA-OAEP data at rest while encrypting all new writes with hybrid `X25519 + ML-KEM-768 + AES-256-GCM`, with built-in zero-downtime re-encryption.
@@ -111,16 +132,51 @@ python -m src.agents.swarm --provider claude --repo /path/to/target-repo --host 
 
 | Flag | Purpose |
 |---|---|
-| `--host H` (repeatable) | Endpoints the Red-Teamer may probe. Nothing else is reachable. |
+| `--host TARGET` (repeatable) | Endpoint the Red-Teamer may probe; nothing else is reachable. Host, `host:port` or URL (see below) |
+| `--targets-file F` | One target per line (`#` comments allowed) |
+| `--probe-discovered-hosts` | Also allow probing outbound hosts found in the code (only when you are authorized to test them) |
 | `--origin H=ADDR[:PORT]` | Origin behind a CDN/LB for host `H`, to detect `ORIGIN_GAP` |
 | `--test-cmd CMD` | Command that verifies fixes (auto-detected: pytest, `go test`, Maven, Gradle, npm) |
 | `--sandbox-image IMG` | Image with the repo's toolchain (e.g. `golang:1.24`, `maven:3-eclipse-temurin-24`) for non-Python repos |
 | `--allow-untested-fixes` | Accept re-scan-verified fixes when no tests can run (marked "NOT RUN" in the report) |
 | `--aws-region R` / `--k8s-namespace N` | Add AWS KMS keys / Kubernetes TLS secrets to the CBOM (uses ambient credentials / in-cluster config) |
 | `--signing-key PATH` | Persistent ML-DSA prover key (created on first use, `PATH.pub` is the public key to give auditors) |
-| `--provider P` | `gemini` (default), `claude` or `openrouter` |
+| `--provider P` | `gemini` (default), `claude`, `openrouter` or `self-hosted` |
+| `--llm-base-url URL` | `self-hosted` only: your OpenAI-compatible endpoint |
 | `--model M`, `--max-steps N` | Model id for the chosen provider, and turn budget |
 | `--effort E` | Claude effort: `low` … `max` (default `high`) |
+
+### Endpoint targets
+
+`--host` takes whatever you have to hand. URL paths, queries and credentials are discarded (never stored or logged).
+
+| Target | Probes |
+|---|---|
+| `api.example.com`, `api.example.com:8443`, `https://api.example.com:8443/v1` | TLS on 443 / the given port |
+| `[2001:db8::10]:443`, `10.0.0.5` | IPv6 / IPv4 literals |
+| `smtp://`, `submission://`, `imap://`, `pop3://`, `ftp://`, `ldap://`, `postgres://`, `mysql://`, `xmpp://` | STARTTLS on the protocol's default port |
+| `smtps://`, `imaps://`, `ldaps://`, `wss://`, `grpcs://`, `mqtts://`, `amqps://`, `rediss://` | Implicit TLS on the protocol's default port |
+| `ssh://bastion.example.com`, `host:22` | SSH key exchange: `SSH_PQ_HYBRID_READY` (mlkem768x25519), `SSH_PQ_NON_NIST` (sntrup761 only), `SSH_CLASSICAL_ONLY` |
+| `oidc://login.example.com` | Identity provider: OIDC discovery and JWKS token-signing keys (`IDP_CLASSICAL_SIGNING` / `IDP_PQ_SIGNING_AVAILABLE`) |
+| `*.example.com` | Scope only: any subdomain the code or configs reveal may be probed |
+
+The probes are handshakes and public metadata reads only: no logins, no payloads, no exploitation. Probe only
+hosts you own or are authorized to test. The same targets work standalone, without an LLM:
+
+```bash
+docker run --rm ghcr.io/sundi133/pqc-security-suite:latest python -m src.redteam.tls_probe smtp://mail.example.com
+docker run --rm ghcr.io/sundi133/pqc-security-suite:latest python -m src.redteam.tls_probe ssh://bastion.example.com
+```
+
+### Air-gapped: self-hosted models
+
+```bash
+python -m src.agents.swarm --provider self-hosted --llm-base-url http://vllm.internal:8000/v1 \
+  --model qwen3-coder --repo /scan --out /out/pack --host api.internal.corp
+```
+
+Any OpenAI-compatible server with tool calling works (vLLM, Ollama `http://host:11434/v1`, LM Studio, TGI,
+llama.cpp server, LiteLLM, Azure OpenAI). `PQC_LLM_API_KEY` is optional. Nothing leaves your network.
 
 Hand the customer `audit-out/pack/audit-pack.zip`, plus `remediation.patch` to apply on a branch:
 
@@ -196,7 +252,7 @@ export PQC_SANDBOX_IMAGE=ghcr.io/sundi133/pqc-security-suite:latest
 
 ## Testing
 
-**1. Unit + integration tests**: crypto engine, envelopes, polyglot discovery, HNDL scoring, TLS prober (mocked and against a live local hybrid-TLS server), every agent guardrail, the full Cartographer → Reporter pipeline, the Gemini, Claude and OpenRouter tool loops (real SDK types, fake transport), signing/verification and the MCP server:
+**1. Unit + integration tests**: crypto engine, envelopes, polyglot discovery, HNDL scoring, TLS prober (mocked and against a live local hybrid-TLS server), every agent guardrail, the full Cartographer → Reporter pipeline, the Gemini, Claude, OpenRouter and self-hosted tool loops (real SDK types, fake transport), SSH key exchange against a real socket server, certificate-chain analysis on generated chains, STARTTLS, identity-provider probing, toolchain blockers, SARIF and the CI gate, signing/verification and the MCP server:
 
 ```bash
 docker compose up --build --abort-on-container-exit
@@ -220,8 +276,10 @@ docker compose run --rm tls-interop
 docker compose run --rm redteam cloudflare.com
 ```
 
-Verdicts: `PQC_HYBRID_READY`, `CLASSICAL_ONLY_FALLBACK`, `MTU_FRAGMENTATION_DROP`, `ORIGIN_GAP` (with `--origin`),
-`TLS13_UNSUPPORTED_OR_UNREACHABLE`.
+Verdicts: `PQC_HYBRID_READY`, `CLASSICAL_ONLY_FALLBACK`, `TLS12_ONLY_NO_PQC`, `MTU_FRAGMENTATION_DROP`,
+`ORIGIN_GAP` (with `--origin`), `TLS13_UNSUPPORTED_OR_UNREACHABLE`. The result also lists every PQ group the
+server accepts and analyzes the certificate chain. Any target from the table above works, e.g.
+`docker compose run --rm redteam ssh://bastion.example.com`.
 
 **5. Generate a CBOM for one of your repos:**
 
@@ -229,7 +287,28 @@ Verdicts: `PQC_HYBRID_READY`, `CLASSICAL_ONLY_FALLBACK`, `MTU_FRAGMENTATION_DROP
 docker compose run --rm -v /path/to/your/repo:/scan:ro cbom /scan
 ```
 
-**6. Run the MCP server** (stdio) for Claude Desktop / Cursor; the client's model becomes the agent and calls
+**6. Gate pull requests in CI** (SARIF to code scanning, fail only on *new* quantum-vulnerable crypto):
+
+```yaml
+permissions: { contents: read, security-events: write }
+steps:
+  - uses: actions/checkout@v7
+  - uses: sundi133/pqc-security-suite@main
+    with:
+      fail-on: P1-HIGH          # none | P0-CRITICAL | P1-HIGH | P2-MEDIUM | P3-LOW
+      baseline: pqc-baseline.json   # optional: a CBOM from main; only findings not in it count
+```
+
+Or with the CLI anywhere (GitLab, Jenkins, Azure DevOps):
+
+```bash
+python -m src.cbom . --out cbom.json --sarif pqc.sarif --baseline pqc-baseline.json --fail-on P1-HIGH
+```
+
+Findings are matched by a line-independent fingerprint, so moving code does not create "new" findings.
+Exit code 1 means the gate failed; `::error file=…` lines annotate the PR.
+
+**7. Run the MCP server** (stdio) for Claude Desktop / Cursor; the client's model becomes the agent and calls
 `start_audit` → `discover` → … → `finalize` with the same guardrails:
 
 ```json
@@ -238,7 +317,7 @@ docker compose run --rm -v /path/to/your/repo:/scan:ro cbom /scan
   "ghcr.io/sundi133/pqc-security-suite:latest", "python", "-m", "src.mcp.pqc_mcp_server"] } } }
 ```
 
-**7. Agentic audit**: see [Run an agentic audit at a customer site](#run-an-agentic-audit-at-a-customer-site).
+**8. Agentic audit**: see [Run an agentic audit at a customer site](#run-an-agentic-audit-at-a-customer-site).
 
 ## Configuration
 
@@ -246,5 +325,7 @@ docker compose run --rm -v /path/to/your/repo:/scan:ro cbom /scan
 - `PQC_SANDBOX_IMAGE` overrides the image the Surgeon sandbox uses (default `pqc-security-suite:latest`, the tag `docker compose` builds).
 - `PQC_PROVIDER`, `PQC_MODEL` set the default model provider and model for `python -m src.agents.swarm`.
 - `PQC_SIGNING_KEY` sets the default `--signing-key` path.
+- `PQC_CRQC_YEAR` (default `2035`, the NIST IR 8547 disallow date) is the quantum horizon used for Mosca timelines.
+- `PQC_LLM_BASE_URL`, `PQC_LLM_API_KEY` configure the `self-hosted` provider.
 
 CI (`.github/workflows/docker.yml`) builds and tests on both `linux/amd64` and `linux/arm64` on every push, every PR, and once a week to catch upstream breakage.
