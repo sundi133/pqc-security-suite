@@ -1,8 +1,8 @@
 """MCP server: the same guarded audit tools the autonomous swarm uses, for Claude Desktop, Cursor, etc.
 
 Flow for the MCP client (the client's model is the agent):
-  start_audit -> discover -> list_findings -> probe_endpoint -> write_plan
-  -> read_file / search_repo -> propose_fix (repeat) -> finalize
+  start_audit -> discover -> list_findings -> probe_endpoint -> report_finding (Hunter) -> write_plan
+  -> read_file / search_repo -> [configure_sandbox] -> propose_fix (repeat) -> finalize
 
 Every tool takes `output_dir` (the audit pack); all state lives there, so the server is stateless.
 """
@@ -30,19 +30,25 @@ def _call(output_dir: str, tool: str, **kwargs) -> str:
 @mcp.tool()
 def start_audit(repo_path: str, output_dir: str, allowed_hosts: list[str] | None = None,
                 test_cmd: str | None = None, aws_regions: list[str] | None = None,
-                k8s_namespaces: list[str] | None = None, probe_discovered_hosts: bool = False) -> str:
+                k8s_namespaces: list[str] | None = None, probe_discovered_hosts: bool = False,
+                allow_dependency_fetch: bool = False, require_exercised_tests: bool = False) -> str:
     """Create an audit session. allowed_hosts is the ONLY set of endpoints that may be probed: hosts, host:port or
     URLs (https://, smtp://, imap://, ldap://, postgres://, ssh://, oidc://) and *.domain wildcards.
-    test_cmd verifies fixes (auto-detected if omitted). The repo itself is never modified."""
+    test_cmd verifies fixes (auto-detected, with per-project toolchain images, if omitted). allow_dependency_fetch
+    lets sandbox images download dependencies at build time. The repo itself is never modified."""
     try:
         s = AuditSession.create(repo_path, output_dir, allowed_hosts=allowed_hosts, test_cmd=test_cmd,
                                 aws_regions=aws_regions, k8s_namespaces=k8s_namespaces,
-                                probe_discovered_hosts=probe_discovered_hosts)
+                                probe_discovered_hosts=probe_discovered_hosts,
+                                allow_dependency_fetch=allow_dependency_fetch,
+                                require_exercised_tests=require_exercised_tests)
     except ToolError as exc:
         return json.dumps({"error": str(exc)})
     return json.dumps({"output_dir": str(s.out), "run_id": s.state["run_id"], "test_cmd": s.state["test_cmd"],
                        "allowed_hosts": s.state["allowed_hosts"],
-                       "targets": [t["canonical"] for t in s.state["targets"]], "next": "call discover"})
+                       "targets": [t["canonical"] for t in s.state["targets"]],
+                       "toolchains": [f"{t['workdir'] or '.'}:{t['kind']}" for t in s.state["toolchains"]],
+                       "next": "call discover"})
 
 
 @mcp.tool()
@@ -74,6 +80,25 @@ def probe_endpoint(output_dir: str, host: str, port: int = 0, origin: str = "") 
     """RED-TEAMER: probe an in-scope target (host, host:port or URL: https/smtp/imap/ldap/postgres/ssh/oidc) for
     post-quantum key exchange, PQ groups, certificate chain, SSH KEX or IdP signing keys; logs transcripts."""
     return _call(output_dir, "probe_endpoint", host=host, port=port, origin=origin)
+
+
+@mcp.tool()
+def report_finding(output_dir: str, file_path: str, line: int, algorithm: str, primitive: str, reasoning: str,
+                   exposure: str = "internal", data_ttl_years: int = 5) -> str:
+    """HUNTER: report quantum-vulnerable crypto the scanner missed (runtime config, reflection, wrapper libraries).
+    file:line must hold the evidence; checked, labelled agent-reported, excluded from the readiness score.
+    primitive: pke|kem|key-agree|signature; exposure: external|internal|data_at_rest."""
+    return _call(output_dir, "report_finding", file_path=file_path, line=line, algorithm=algorithm,
+                 primitive=primitive, reasoning=reasoning, exposure=exposure, data_ttl_years=data_ttl_years)
+
+
+@mcp.tool()
+def configure_sandbox(output_dir: str, base_image: str, test_cmd: str, workdir: str = "",
+                      setup_commands: list[str] | None = None) -> str:
+    """Set the verification sandbox when auto-provisioning gave no usable test oracle: an official toolchain image
+    and ONE test-runner command. Accepted only if the untouched code passes with a non-zero test count."""
+    return _call(output_dir, "configure_sandbox", base_image=base_image, test_cmd=test_cmd, workdir=workdir,
+                 setup_commands=setup_commands or [])
 
 
 @mcp.tool()

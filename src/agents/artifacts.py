@@ -137,6 +137,39 @@ def render_plan(cbom: dict, endpoints: list[dict], patches: list[dict], rejected
         for host, info in list(outbound.items())[:40]:
             lines.append(f"| `{host}` | {', '.join(info['schemes'])} | {', '.join(f'`{x}`' for x in info['locations'])} "
                          f"| {'yes' if host in probed else 'no'} |")
+    libs = (ledger or {}).get("crypto_libraries") or []
+    if libs:
+        lines += ["", "## Crypto libraries (dependency manifests)",
+                  "Classical libraries need a migration path; `pqc-capable` ones ship ML-KEM / ML-DSA but default to "
+                  "classical. *Hidden usage* means the library is imported where no crypto was detected: the algorithm "
+                  "is chosen somewhere the scanner cannot see (config, reflection) — review those files.",
+                  "| Library | Ecosystem | Version | Category | Declared in | Imported by | Hidden usage | Note |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for lib in libs[:60]:
+            imp = lib.get("imported_by") or []
+            lines.append(f"| `{lib['name']}` | {lib['ecosystem']} | {lib.get('version') or '?'} | **{lib['category']}** | "
+                         f"`{lib['manifest']}` | {len(imp)} file(s) | "
+                         f"{', '.join(f'`{x}`' for x in lib.get('imported_without_detected_crypto', [])[:3]) or '—'} | "
+                         f"{lib['note']} |")
+    agent = [c for c in cbom.get("components", []) if props(c).get("pqc:source", "").startswith("agent:hunter")]
+    if agent:
+        lines += ["", "## Agent-reported findings (Hunter) — reviewer must confirm",
+                  "Found by the agent's reasoning, checked against the file, but not re-detectable by the deterministic "
+                  "scanner. They are excluded from the readiness percentage.",
+                  "| ID | Algorithm | Location | Evidence | Reasoning |", "|---|---|---|---|---|"]
+        for c in agent:
+            pr = props(c)
+            lines.append(f"| `{c['bom-ref']}` | {c['name']} | `{pr.get('pqc:location')}` | `{pr.get('pqc:evidence', '')}` | "
+                         f"{pr.get('pqc:agent-reasoning', '')[:300]} |")
+    oracle_fixes = [p for p in patches if p.get("oracle")]
+    if oracle_fixes:
+        lines += ["", "## Verification evidence (test oracle)",
+                  "| Finding | Sandbox | Baseline tests | Mutation check | Result |", "|---|---|---|---|---|"]
+        for p in oracle_fixes:
+            o = p["oracle"]
+            lines.append(f"| `{p['finding_id']}` | {o.get('sandbox')} `{o.get('image') or ''}` | "
+                         f"{o.get('baseline_tests') if o.get('baseline_tests') is not None else '?'} | "
+                         f"{o.get('mutation') or 'n/a'} | {p['tests']} |")
     if ledger:
         ns = ledger.get("not_scanned", {})
         lines += [
@@ -241,6 +274,12 @@ def render_executive_report(bundle: dict, endpoints: list[dict]) -> str:
         f"- **Verified fixes:** {sur['verified_patches']} (rejected attempts: {sur['rejected_attempts']}); "
         f"sandbox isolation: `{', '.join(sur['isolation_modes']) or 'n/a'}`",
         f"- **Endpoints probed:** {len(endpoints)}",
+        *([f"- **Agent-reported (Hunter):** {bundle['hunter']['reported']} findings "
+           f"({bundle['hunter']['fixed']} fixed, {bundle['hunter']['rejected_reports']} reports rejected by evidence "
+           "checks); excluded from the readiness score"] if bundle.get("hunter", {}).get("reported") else []),
+        *([f"- **Fixes whose code the tests did not exercise:** "
+           f"{sum(1 for p in sur['patches'] if p.get('mutation') == 'not-exercised')} (labelled in the plan)"]
+          if any(p.get("mutation") == "not-exercised" for p in sur["patches"]) else []),
         "",
         "## Endpoints",
     ]

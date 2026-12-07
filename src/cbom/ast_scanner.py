@@ -1,5 +1,5 @@
 import ast
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 VULNERABLE_CALLS = {
@@ -26,6 +26,7 @@ class CryptoFinding:
     remediation_hint: str = ""
     detector: str = "python-ast"
     evidence: str = ""
+    context: dict = field(default_factory=dict)  # call-graph reachability, callers, confidence
 
     def to_dict(self) -> dict:
         return asdict(self)

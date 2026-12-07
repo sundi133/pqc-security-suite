@@ -75,6 +75,14 @@ jobs:
           assert res["isolated_docker"] and res["verified"], res
           PY
 
+      - name: Go fix verified on an auto-provisioned toolchain (oracle + mutation, Docker-out-of-Docker)
+        run: |
+          docker run --rm --group-add "$(stat -c %g /var/run/docker.sock)" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            pqc-security-suite:latest pytest -q -p no:cacheprovider tests/test_semantic_oracle.py -k e2e -rs \
+            | tee /tmp/go-e2e.log
+          grep -q "1 passed" /tmp/go-e2e.log
+
       - name: Agentic audit end-to-end (Docker-out-of-Docker sandbox, signed pack)
         run: |
           mkdir -p /tmp/e2e/repo/app /tmp/e2e/repo/tests /tmp/e2e/out && chmod 777 /tmp/e2e/out

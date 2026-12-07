@@ -120,7 +120,7 @@ def test_polyglot_discovery_and_coverage_ledger(customer_repo):
     assert ledger["not_scanned"]["unsupported_extensions"].get(".md") == 1
     assert {"python", "jvm", "go", "javascript", "config", "certificate"} <= set(ledger["files_scanned_by_language"])
     java = next(f for f in findings if f.algorithm == "SHA256withECDSA")
-    assert java.evidence.startswith("Signature s = Signature.getInstance") and java.detector == "java-signature"
+    assert java.evidence.startswith("Signature s = Signature.getInstance") and java.detector == "sem-java-sha256withecdsa-signature"
 
 
 @pytest.mark.parametrize("primitive,exposure,ttl,expected", [

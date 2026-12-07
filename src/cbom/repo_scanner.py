@@ -11,7 +11,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src.cbom import outbound
+from src.cbom import dependencies, outbound, semantic
 from src.cbom.ast_scanner import CryptoFinding, scan_python_source
 from src.cbom.polyglot_scanner import classify, scan_file, scan_python_pq
 
@@ -40,12 +40,31 @@ def iter_repo_files(root: Path, extra_skip: set[Path] | None = None):
             yield full, full.relative_to(root).as_posix()
 
 
-def scan_file_any(path: Path, rel: str) -> tuple[str | None, list[CryptoFinding]]:
-    """Scan a single file with whichever detector covers it (Python AST or polyglot)."""
-    if path.suffix.lower() == ".py":
+def merge_semantic(sem: list[CryptoFinding], regex: list[CryptoFinding]) -> list[CryptoFinding]:
+    """Semantic findings win on any line they cover; regex rules still cover lines the parser-based catalog missed."""
+    covered = {f.location for f in sem}
+    return sem + [f for f in regex if f.location not in covered]
+
+
+def scan_file_full(path: Path, rel: str) -> tuple[str | None, list[CryptoFinding], semantic.FileModel | None]:
+    """Scan one file with every detector that covers it. Returns (language, findings, semantic file model)."""
+    suffix = path.suffix.lower()
+    if suffix == ".py":
         text = path.read_text(encoding="utf-8")
-        return "python", scan_python_source(text, rel) + scan_python_pq(text, rel)
-    return scan_file(path, rel)
+        return "python", scan_python_source(text, rel) + scan_python_pq(text, rel), semantic.python_model(text, rel)
+    lang, findings = scan_file(path, rel)
+    sem_lang = semantic.EXT_LANG.get(suffix)
+    if sem_lang is None or lang in (None, "config", "certificate", "toolchain") or not semantic.available(sem_lang):
+        return lang, findings, None
+    text = path.read_text(encoding="utf-8", errors="replace")
+    sem, model = semantic.scan_semantic(text, rel, sem_lang)
+    return lang, merge_semantic(sem, findings), model
+
+
+def scan_file_any(path: Path, rel: str) -> tuple[str | None, list[CryptoFinding]]:
+    """Scan a single file with whichever detectors cover it (Python AST, tree-sitter semantic, regex rules)."""
+    lang, findings, _ = scan_file_full(path, rel)
+    return lang, findings
 
 
 def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tuple[list[CryptoFinding], dict]:
@@ -58,6 +77,10 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
     errors: list[dict] = []
     files_seen = 0
     outbound_hits: list[dict] = []
+    models: dict[str, semantic.FileModel] = {}
+    semantic_files: Counter = Counter()
+    no_grammar: Counter = Counter()
+    manifests: list[tuple[str, str]] = []
 
     for item, rel in iter_repo_files(root, extra_skip):
         if item == "dir-skip":
@@ -72,6 +95,11 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
                 outbound_hits += outbound.scan_outbound(path.read_text(encoding="utf-8", errors="ignore"), rel)
             except OSError:
                 pass
+        if dependencies.is_manifest(path) and path.stat().st_size <= MAX_FILE_BYTES:
+            try:
+                manifests.append((rel, path.read_text(encoding="utf-8", errors="ignore")))
+            except OSError:
+                pass
         lang = classify(path)
         if lang is None:
             unsupported[path.suffix.lower() or "<none>"] += 1
@@ -80,12 +108,23 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
             too_large.append(rel)
             continue
         try:
-            _, hits = scan_file_any(path, rel)
+            _, hits, model = scan_file_full(path, rel)
             findings.extend(hits)
             by_lang[lang] += 1
+            sem_lang = semantic.EXT_LANG.get(path.suffix.lower())
+            if model is not None:
+                models[rel] = model
+                semantic_files[model.lang] += 1
+            elif sem_lang and lang not in ("config", "certificate", "toolchain"):
+                no_grammar[sem_lang] += 1
         except (SyntaxError, UnicodeDecodeError, ValueError, OSError) as exc:
             errors.append({"file": rel, "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
 
+    semantic.trace_reachability(models, findings)
+    libraries = dependencies.inventory(manifests)
+    dependencies.cross_reference(libraries, models, findings)
+    reach = Counter(("entry" if f.context.get("entry_points") else "wrapped" if f.context.get("callers") else "local")
+                    for f in findings if f.context and not f.nist_quantum_level)
     scanned = sum(by_lang.values())
     ledger = {
         "generated": datetime.now(timezone.utc).isoformat(),
@@ -102,17 +141,33 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
         },
         "detectors": {
             "python": "AST (cryptography/hazmat calls, JWT algorithms)",
-            "jvm/go/javascript/csharp/rust/c-cpp": "targeted regex rules with matched-line evidence",
+            "semantic": "tree-sitter parse trees (Java, Kotlin, Go, JS/TS, C#, Rust, C/C++) + Python AST: import/alias "
+                        "and constant resolution, standard-library and third-party crypto API catalog, PQC recognition",
+            "reachability": "in-repo call graph: wrapper functions, callers and HTTP/RPC entry points per finding",
+            "regex": "targeted line rules (fallback for lines the semantic catalog does not cover, and no-grammar files)",
+            "dependencies": "crypto libraries declared in package manifests (classical / PQC-capable / PQC)",
             "config": "nginx/OpenSSL/HAProxy TLS groups & protocols, Terraform/CloudFormation KMS & ELB, cert-manager",
             "certificate": "X.509 / PEM / DER public-key algorithm parsing",
             "toolchain": "Go / Java versions and container base images that cannot do ML-KEM (OpenSSL < 3.5)",
             "outbound": "URLs in code/config: endpoints this code connects to (probe with operator opt-in)",
         },
         "outbound_endpoints": outbound.summarize(outbound_hits),
+        "semantic": {
+            "files_parsed_by_language": dict(sorted(semantic_files.items())),
+            "files_without_grammar": dict(sorted(no_grammar.items())),
+            "functions_indexed": sum(len(m.functions) for m in models.values()),
+            "entry_points_found": sum(1 for m in models.values() for f in m.functions if f.entry),
+            "vulnerable_findings_by_reachability": dict(reach),
+        },
+        "crypto_libraries": libraries,
+        "crypto_libraries_summary": dependencies.summarize(libraries),
         "scanners": {"code": {"status": "ok", "findings": len(findings)}},
         "known_limitations": [
-            "Regex detectors find direct API use; crypto chosen via runtime config or wrappers may be missed.",
-            "Transitive dependencies and compiled binaries are not inspected.",
+            "Algorithms chosen at runtime (config files, environment, reflection) are only resolved when they are "
+            "string constants in the repo; the agentic Hunter reviews the rest and its findings are labelled.",
+            "Call-graph tracing resolves callees by name within a language family (no type inference); dynamic "
+            "dispatch and dependency-injected implementations can hide callers.",
+            "Transitive dependencies and compiled binaries are not inspected (declared crypto libraries are listed).",
             "TLS settings inherited from library defaults are only visible to the live red-team probe.",
         ],
     }
