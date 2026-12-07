@@ -1,0 +1,14 @@
+.git
+.github
+.gitignore
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.venv
+venv
+.env
+*.pem
+*.key
+audit-pack
+.DS_Store
+docker-compose.yml

@@ -1,0 +1,12 @@
+# liboqs-python major.minor MUST match LIBOQS_VERSION in the Dockerfile.
+liboqs-python==0.16.0.2
+
+# Upper bounds stop a future major release from silently breaking the build
+# (mcp 2.0 removing FastMCP did exactly that). Tested versions in comments.
+cryptography>=44.0.0,<52      # 51.0.1
+pyyaml>=6.0.2,<7              # 6.0.4
+pytest>=8.3.0,<10             # 9.2.0
+boto3>=1.35.0,<2              # 1.44.19
+kubernetes>=31.0.0,<38        # 37.0.3
+mcp>=2.0.0,<3                 # 2.3.0
+google-genai>=1.0.0,<4        # 3.7.0

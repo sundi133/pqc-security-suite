@@ -1,0 +1,6 @@
+crypto_policy:
+  hybrid_mode: true
+  kem_algorithm: "ML-KEM-768"     # FIPS 203 (swappable to ML-KEM-1024)
+  sig_algorithm: "ML-DSA-65"      # FIPS 204 (swappable to ML-DSA-87 or SLH-DSA-SHA2-128f)
+  symmetric_cipher: "AES-256-GCM"
+  tls_groups: "X25519MLKEM768:MLKEM768"

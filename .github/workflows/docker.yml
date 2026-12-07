@@ -1,0 +1,64 @@
+name: docker-build-and-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly: catch upstream breakage (new dependency majors, base image changes) early.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The `test` stage runs pytest + the hybrid TLS interop handshake during the build.
+      - name: Build image and run test suite
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: test
+          platforms: ${{ matrix.platform }}
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: pqc-security-suite:latest
+          cache-from: type=gha,scope=${{ matrix.platform }}
+
+      - name: docker compose smoke test
+        run: docker compose run --rm pqc-suite pytest -q tests/
+
+      - name: Docker-isolated Surgeon sandbox (--network none)
+        run: |
+          mkdir -p /tmp/sbx
+          printf 'def ok():\n    return True\n' > /tmp/sbx/service.py
+          printf 'from service import ok\ndef test_ok():\n    assert ok() == 42\n' > /tmp/sbx/test_service.py
+          PYTHONPATH=. python3 - <<'PY'
+          from src.remediation.sandbox import run_isolated_surgeon_verification as run
+          res = run("/tmp/sbx", "service.py", "def ok():\n    return 42\n", test_cmd="pytest -q")
+          print(res)
+          assert res["isolated_docker"] and res["verified"], res
+          PY
