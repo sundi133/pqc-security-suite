@@ -83,6 +83,20 @@ def fingerprint(f: CryptoFinding) -> str:
     return hashlib.sha256(f"{f.source}|{file}|{f.algorithm}|{getattr(f, 'detector', '')}|{evidence}".encode()).hexdigest()[:20]
 
 
+def _context_properties(ctx: dict) -> list[dict]:
+    props = []
+    for key, name in (("wrapped_by", "pqc:wrapped-by"), ("reachability", "pqc:reachability"),
+                      ("exposure_upgraded_from", "pqc:exposure-upgraded-from"), ("confidence", "pqc:confidence"),
+                      ("reported_by", "pqc:reported-by"), ("reasoning", "pqc:agent-reasoning")):
+        if ctx.get(key):
+            props.append({"name": name, "value": str(ctx[key])[:500]})
+    if ctx.get("entry_points"):
+        props.append({"name": "pqc:entry-points", "value": "; ".join(ctx["entry_points"][:5])})
+    if ctx.get("callers"):
+        props.append({"name": "pqc:callers", "value": "; ".join(ctx["callers"][:8])})
+    return props
+
+
 def component_for(f: CryptoFinding, ref: str) -> dict:
     risk = score_hndl_risk(f)
     m, c = mosca(f), compliance(f)
@@ -113,6 +127,7 @@ def component_for(f: CryptoFinding, ref: str) -> dict:
             {"name": "pqc:fingerprint", "value": fingerprint(f)},
             *([{"name": "pqc:detector", "value": f.detector}] if getattr(f, "detector", "") else []),
             *([{"name": "pqc:evidence", "value": f.evidence}] if getattr(f, "evidence", "") else []),
+            *_context_properties(getattr(f, "context", None) or {}),
         ],
     }
 

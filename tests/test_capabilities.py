@@ -381,7 +381,7 @@ def test_sarif_export(tmp_path):
     assert sarif["version"] == "2.1.0"
     run = sarif["runs"][0]
     (res,) = run["results"]  # the quantum-safe ML-KEM use is inventoried but not an alert
-    assert res["ruleId"] == "pqc/go-rsa-keygen" and res["level"] == "error"
+    assert res["ruleId"] == "pqc/sem-go-rsa-pke" and res["level"] == "error"
     assert res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "k.go"
     assert res["locations"][0]["physicalLocation"]["region"]["startLine"] == 2
     assert res["partialFingerprints"]["pqcFingerprint/v1"]

@@ -8,16 +8,21 @@ Autonomous Post-Quantum Cryptography (PQC) security suite: AST/KMS/K8s CycloneDX
 
 ```
 [Cartographer] ──► cbom-before.json + coverage-ledger.json
-      │              Python AST + Java/Kotlin, Go, JS/TS, C#, Rust, C/C++, nginx/OpenSSL/HAProxy/Envoy/Apache,
+      │              semantic parse trees (tree-sitter: Java/Kotlin, Go, JS/TS, C#, Rust, C/C++; Python AST) with
+      │              alias/constant resolution, a third-party crypto-API catalog and call-graph reachability,
+      │              crypto-library inventory from manifests, nginx/OpenSSL/HAProxy/Envoy/Apache,
       │              sshd_config, Terraform/CloudFormation, cert-manager, X.509/PEM certs, AWS KMS, K8s TLS secrets,
       │              toolchain blockers (Go < 1.24, Java < 24, OpenSSL < 3.5 base images), outbound dependencies
+[Hunter]       ──► agent-reported findings (config-/reflection-driven crypto the scanner cannot see),
+      │              evidence-checked against the file, labelled, excluded from the readiness score
 [Red-Teamer]   ──► endpoint-transcripts.json: TLS (all PQ groups, TLS 1.2-only, MTU drop, origin gap, cert chain),
       │              STARTTLS (SMTP/IMAP/LDAP/Postgres/MySQL/...), SSH key exchange, OIDC/JWKS token-signing keys
       │
 [Planner]      ──► REMEDIATION-PLAN.md (P0–P3 sequenced by HNDL risk, NIST IR 8547 / CNSA 2.0 + analyst notes)
       │
 [Surgeon]      ──► patches/NNN-<finding>.patch + remediation.patch (git-apply ready)
-      │              each fix: sandboxed tests (--network none) + re-scan + automatic rollback on failure
+      │              each fix: test oracle (baseline green, tests counted, mutation check) on an
+      │              auto-provisioned toolchain image, --network none + re-scan + rollback on failure
 [Prover]       ──► ML-DSA-65 signed proof-bundle.json + cbom-after.json (real re-scan of the fixed tree)
       │
 [Reporter]     ──► EXECUTIVE-REPORT.md + findings.sarif + audit-pack.zip  (verify: python -m src.agents.verify)
@@ -32,7 +37,9 @@ code, not in the prompt, so they are identical whichever model you pick:**
 |---|---|
 | Customer repo is never modified | Fixes land in a private workspace copy and are emitted as patches; output dir must be outside the repo |
 | Probe only approved hosts | `probe_endpoint` refuses anything not passed with `--host` / `--origin` |
-| Fixes must actually work | Operator-defined test command runs in a `--network none`, read-only, cap-dropped container; the agent cannot change the command or edit test files |
+| Fixes must actually work | Tests run in a `--network none`, cap-dropped container on a toolchain image provisioned per project (Go, Maven/Gradle, Node, Rust, .NET, Python); the agent cannot edit test files and can only set a sandbox if the operator didn't |
+| The tests themselves must be meaningful | **Test oracle:** the suite must pass on the untouched code and actually run tests (count > 0), a fix may not make fewer tests run, and the affected function is deliberately broken once: if the tests still pass they don't exercise the change, and the fix is labelled (or rejected with `--require-exercised-tests`) |
+| Agent findings can't inflate results | Hunter reports must point at crypto evidence in the file (or a config value it reads), are de-duplicated, labelled *reviewer must confirm*, and never count toward the readiness score |
 | Fixes must actually remove the risk | The changed file is re-scanned: the finding must disappear and no new quantum-vulnerable crypto may appear; otherwise rolled back (max 3 attempts per finding) |
 | Before/after can't be self-reported | `cbom-after.json` is produced by re-scanning the remediated tree, never by the model |
 | Tamper-evident audit trail | Every tool call is logged to `agent-trace.jsonl`; all artifacts are hashed into an ML-DSA-65 signed proof bundle |
@@ -46,6 +53,9 @@ it, or see crypto that never crosses the inspection point. This suite covers the
 | Capability | What you get |
 |---|---|
 | **One inventory across layers** | Code, configs, certificates, toolchains, cloud KMS, K8s secrets **and** live endpoints in a single CycloneDX 1.7 CBOM; live probe results become findings (`ep-…`) next to the code that causes them |
+| **Semantic discovery** | Real parse trees, not line regexes: imports and aliases (`import r "crypto/rsa"`, `const {generateKeyPairSync: gk} = require("crypto")`) and string constants (`getInstance(ALG)`) are resolved; a catalog covers JCA, BouncyCastle, Nimbus, Auth0, Tink, golang-jwt, x/crypto, node `crypto`/WebCrypto, node-forge, elliptic, tweetnacl, @noble, .NET, IdentityModel, RustCrypto, ring, jsonwebtoken, OpenSSL EVP, mbedTLS, wolfSSL, libsodium, liboqs |
+| **Crypto behind wrappers** | A call graph traces each primitive from the wrapper that holds it to the HTTP/RPC handlers that reach it (Spring, JAX-RS, ASP.NET, net/http, gin, echo, Express, NestJS, actix/axum, Flask/FastAPI); internal-looking crypto reachable from an endpoint is re-rated external |
+| **Library inventory** | Crypto libraries in package.json, requirements/pyproject, go.mod, pom/Gradle, Cargo, .csproj classified classical / PQC-capable (by version) / PQC; libraries imported where nothing was detected become *hidden-usage leads* for the Hunter |
 | **Root cause, not symptom** | A classical handshake is traced to the `ssl_ecdh_curve`, `CurvePreferences`, `KexAlgorithms`, ELB policy, JDK version or base image that forces it |
 | **Capability blockers** | Go < 1.24, Java < 24 and OpenSSL < 3.5 base images (Debian ≤ 12, Ubuntu ≤ 24.04, Alpine < 3.22, UBI ≤ 9) are flagged: they must be upgraded before any PQC change can work |
 | **Every protocol, not just HTTPS** | TLS on any port, STARTTLS (SMTP, IMAP, POP3, LDAP, FTP, Postgres, MySQL, XMPP), SSH key exchange (no login needed), identity-provider token signing (OIDC discovery + JWKS) |
@@ -57,13 +67,37 @@ it, or see crypto that never crosses the inspection point. This suite covers the
 | **Shift left** | SARIF for code scanning, a baseline gate that fails only on *new* vulnerable crypto, and a GitHub Action |
 | **Air-gapped** | Run the agent on your own model (vLLM, Ollama, LM Studio, LiteLLM, Azure OpenAI) so source never leaves the network |
 
+### Why semantic + agentic, not one or the other
+
+The **deterministic scanner is the referee**: it produces the before/after CBOM and decides whether a fix removed
+the risk, so a model can neither invent progress nor talk a finding away. It parses every file into a syntax tree,
+resolves imports, aliases and constants, matches a catalog of standard-library and third-party crypto APIs, and
+builds a call graph so crypto inside wrappers is traced to the endpoints that reach it (`pqc:wrapped-by`,
+`pqc:callers`, `pqc:reachability` in the CBOM). Lines the catalog doesn't cover still fall back to regex rules.
+
+The **agent reasons about what a referee can't see**: algorithms chosen from config, environment or reflection,
+wrapper libraries outside the catalog, languages without a parser. It gets concrete leads (files that import a
+classical crypto library where nothing was detected) and files findings with `report_finding`; each one must point
+at real evidence and is labelled *agent-reported* in the plan, SARIF and CBOM. Readiness percentages use only the
+deterministic findings.
+
+**Verification works the same way.** Toolchain images are provisioned per project, and the agent may propose a
+sandbox only when the operator didn't, using an official image and one test-runner invocation. It can't cheat: the
+baseline must be green with a non-zero test count, the config is frozen after the first accepted fix, and every
+fix verified in an agent-configured sandbox must pass the mutation check.
+
 ### Components
 - **Versioned Ciphertext Envelopes (`src/agility/envelopes.py`)**: Decrypts legacy RSA-OAEP data at rest while encrypting all new writes with hybrid `X25519 + ML-KEM-768 + AES-256-GCM`, with built-in zero-downtime re-encryption.
 - **Audit session & tools (`src/agents/session.py`)**: the guarded tool surface shared by the swarm and the MCP server.
 - **Autonomous swarm (`src/agents/swarm.py`)**: provider-agnostic runner with a step budget, retries and auto-finalize.
 - **LLM providers (`src/agents/providers.py`)**: Gemini, Claude and OpenRouter tool-calling loops. Tool arguments are
   schema-validated before anything runs; a truncated or malformed tool call goes back to the model as an error.
-- **Discovery (`src/cbom/`)**: polyglot scanner, coverage ledger, HNDL risk scoring (P0–P3), CycloneDX 1.7 CBOM.
+- **Discovery (`src/cbom/`)**: semantic scanner (`semantic.py`: tree-sitter models, API catalog, reachability,
+  mutation operators), dependency inventory (`dependencies.py`), regex fallback rules, coverage ledger, HNDL risk
+  scoring (P0–P3), CycloneDX 1.7 CBOM.
+- **Toolchain provisioning (`src/remediation/toolchain.py`)**: detects every project in a monorepo, picks an official
+  image at the PQC-capable minimum (Go 1.24, JDK 25, .NET from the TFM), and builds a cached derived image with
+  dependencies prefetched (`--allow-dependency-fetch`); tests still run with no network.
 - **Live TLS Red-Teamer (`src/redteam/tls_probe.py`)**: hybrid `X25519MLKEM768`, classical fallback, MTU fragmentation drops, origin gaps behind CDNs/load balancers.
 - **Isolated sandbox (`src/remediation/sandbox.py`)**: Docker (`--network none`, `--read-only`, `--cap-drop ALL`), works Docker-out-of-Docker by streaming the repo over stdin; clearly-labelled process fallback.
 - **MCP server (`src/mcp/pqc_mcp_server.py`)**: the same tools for Claude Desktop, Cursor or any MCP client.
@@ -136,8 +170,11 @@ python -m src.agents.swarm --provider claude --repo /path/to/target-repo --host 
 | `--targets-file F` | One target per line (`#` comments allowed) |
 | `--probe-discovered-hosts` | Also allow probing outbound hosts found in the code (only when you are authorized to test them) |
 | `--origin H=ADDR[:PORT]` | Origin behind a CDN/LB for host `H`, to detect `ORIGIN_GAP` |
-| `--test-cmd CMD` | Command that verifies fixes (auto-detected: pytest, `go test`, Maven, Gradle, npm) |
-| `--sandbox-image IMG` | Image with the repo's toolchain (e.g. `golang:1.24`, `maven:3-eclipse-temurin-24`) for non-Python repos |
+| `--test-cmd CMD` | Command that verifies fixes. Default: per project (monorepos too), from the nearest go.mod, pom.xml, build.gradle, package.json, Cargo.toml, .csproj or Python manifest |
+| `--sandbox-image IMG` | Override the auto-provisioned toolchain image (default: `golang:≥1.24`, `maven:3-eclipse-temurin-25`, `gradle:jdk25`, `node:N`, `rust:1`, `mcr.microsoft.com/dotnet/sdk:N`, or this image for Python) |
+| `--allow-dependency-fetch` | Build each toolchain image once with the project's dependencies prefetched (`go mod download`, `mvn dependency:go-offline`, `npm ci --ignore-scripts`, `cargo fetch`, `dotnet restore`, `pip install`). Only the image build has network; tests always run with `--network none` |
+| `--require-exercised-tests` | Reject fixes whose code the tests never execute (mutation check) instead of labelling them |
+| `--sandbox-timeout S` | Seconds per sandboxed test run (default 300, 900 for compiled toolchains) |
 | `--allow-untested-fixes` | Accept re-scan-verified fixes when no tests can run (marked "NOT RUN" in the report) |
 | `--aws-region R` / `--k8s-namespace N` | Add AWS KMS keys / Kubernetes TLS secrets to the CBOM (uses ambient credentials / in-cluster config) |
 | `--signing-key PATH` | Persistent ML-DSA prover key (created on first use, `PATH.pub` is the public key to give auditors) |
@@ -197,7 +234,9 @@ python -m src.agents.verify audit-out/pack/audit-pack.zip --pubkey keys/prover.k
 | `error: Set …_API_KEY` and exit code 2 | The chosen provider has no credentials in the container: export the key and pass it with `-e` |
 | `permission denied … docker.sock` | Linux: add `--group-add "$(stat -c %g /var/run/docker.sock)"`; macOS: `--user root` |
 | Report says isolation `process` | The Docker socket was not mounted or not reachable; fixes were still tested, but without a container boundary |
-| Every fix rejected with test failures on a non-Python repo | Pass `--sandbox-image` with the repo's toolchain, and `--test-cmd` if auto-detection picked the wrong command |
+| `No usable test oracle … exit 127` or dependency errors | The toolchain image has no dependencies: add `--allow-dependency-fetch` (network at image build only), or pass `--sandbox-image` / `--test-cmd`. If the operator set neither, the agent may fix it itself with `configure_sandbox` |
+| `tests already fail on the unmodified code` | The project's tests are red before any change, so they cannot judge a fix: fix the suite or point `--test-cmd` at a green subset |
+| Patches labelled "tests do not exercise the changed code" | The tests passed even with the affected function broken: add coverage, or use `--require-exercised-tests` to refuse such fixes |
 | OpenRouter: no endpoints found for the model | No provider of that model supports tools with data collection denied: pick another model or pass `--openrouter-allow-data-collection` if the customer allows it |
 | Agent stopped early (step budget, API error, refusal) | The runner still finalizes and signs the pack; the reason is in `EXECUTIVE-REPORT.md`. Re-run with a larger `--max-steps` or another provider |
 

@@ -39,6 +39,15 @@ SYSTEM_PROMPT = """You are an autonomous Post-Quantum Cryptography (PQC) migrati
 repository. You play six roles in order and you must keep going until the audit is finalized.
 
 1. CARTOGRAPHER — call `discover` once, then `list_findings` (highest HNDL risk first). Check coverage gaps.
+   Discovery is semantic (parse trees, import/constant resolution, a crypto-API catalog, call-graph reachability:
+   `pqc:reachability` / `pqc:wrapped-by` tell you which HTTP/RPC handlers reach a primitive through wrappers).
+1b. HUNTER — the deterministic scanner cannot see algorithms chosen at runtime (config files, env vars, reflection,
+   DI), crypto in wrapper libraries outside its catalog, or languages without a parser. Use discover's
+   `hunter_leads` (files importing crypto libraries with nothing detected, files without a parser) and
+   `search_repo` to look for them. For each real, quantum-vulnerable use call `report_finding` with the exact
+   file:line holding the evidence and your reasoning (data flow, what it protects). Be precise: reports are
+   checked against the file, labelled agent-reported, and never inflate the readiness score. Do not report
+   test code, comments, or post-quantum usage.
 2. RED-TEAMER — call `probe_endpoint` once for every in-scope target you were given, passing the target string
    exactly as listed (it carries the protocol and port; others are refused). Hosts under a wildcard scope may be
    probed when the code or configs reveal them. Live results join the CBOM as findings (ids `ep-...`).
@@ -58,6 +67,11 @@ repository. You play six roles in order and you must keep going until the audit 
    - For TLS configs, prefer hybrid groups with classical fallback (e.g. `ssl_ecdh_curve X25519MLKEM768:X25519;`).
    - Only import libraries the project already depends on or the standard library provides, or the tests fail.
    - If a fix is rejected, read the reasons, adjust, retry (max 3 attempts), or move on and document it.
+   - Fixes are checked by a TEST ORACLE: the tests must pass on the untouched code and actually run, and the
+     affected function is deliberately broken once to see whether the tests notice. Toolchain images (Go, JVM,
+     Node, Rust, .NET, Python) are provisioned automatically (`sandbox_plan` in discover). If propose_fix says
+     there is no usable oracle and you may configure one, call `configure_sandbox` once with an official image
+     and a single test-runner command; it is accepted only if the baseline is green with a non-zero test count.
    - Do not attempt AWS KMS / K8s findings in code: they need key rotation; document them in the plan.
 5. PROVER + REPORTER — when done (or out of useful fixes), call `write_plan` again with final notes, then
    `finalize` with a short executive_summary for a CISO. `finalize` re-scans, signs with ML-DSA and packages
@@ -80,7 +94,9 @@ def run_audit(repo: str, out_dir: str, hosts: list[str] | None = None, origins: 
     prompt = (f"Run a full Plan -> Prove -> Report PQC audit of repository '{session.repo.name}'. "
               f"In-scope endpoints: {', '.join(targets) or 'none'}"
               + (f"; wildcard scope: {', '.join(wild)}" if wild else "") + ". "
-              f"Sandbox test command: {session.state['test_cmd'] or 'none detected'}.")
+              f"Sandbox test command: {session.state['test_cmd'] or 'none detected'} "
+              f"({session.state.get('test_cmd_source', 'auto-detected')}); toolchain projects: "
+              f"{', '.join((t['workdir'] or '.') + ':' + t['kind'] for t in session.state.get('toolchains', [])) or 'none'}.")
 
     def is_done() -> bool:
         return AuditSession(out_dir).state["finalized"]
@@ -156,6 +172,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sandbox-image", default=None, help="Image with the repo's toolchain for fix verification")
     ap.add_argument("--no-docker", action="store_true", help="Force process isolation (not a security boundary)")
     ap.add_argument("--allow-untested-fixes", action="store_true", help="Accept fixes when no tests can run")
+    ap.add_argument("--allow-dependency-fetch", action="store_true",
+                    help="Let auto-provisioned sandbox images download the repo's dependencies at image build time "
+                         "(tests still run with --network none). Without it, only offline/vendored builds verify")
+    ap.add_argument("--require-exercised-tests", action="store_true",
+                    help="Reject fixes whose code the tests do not exercise (mutation check), instead of labelling them")
+    ap.add_argument("--sandbox-timeout", type=int, default=None,
+                    help="Seconds per sandboxed test run (default 300; 900 for compiled toolchains)")
     ap.add_argument("--aws-region", action="append", default=[], help="Include AWS KMS keys from region (repeatable)")
     ap.add_argument("--k8s-namespace", action="append", default=[], help="Include K8s TLS secrets (repeatable)")
     ap.add_argument("--signing-key", default=os.environ.get("PQC_SIGNING_KEY"),
@@ -193,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
             log=lambda m: print(m, file=sys.stderr, flush=True),
             test_cmd=args.test_cmd, sandbox_image=args.sandbox_image, use_docker=not args.no_docker,
             allow_untested_fixes=args.allow_untested_fixes, aws_regions=args.aws_region,
+            allow_dependency_fetch=args.allow_dependency_fetch, require_exercised_tests=args.require_exercised_tests,
+            sandbox_timeout=args.sandbox_timeout,
             k8s_namespaces=args.k8s_namespace, policy_path=args.policy, signing_key=args.signing_key,
         )
     except ToolError as exc:
