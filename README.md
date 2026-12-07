@@ -28,11 +28,33 @@ The `Dockerfile` is multi-stage:
 
 ## Quick start
 
+Use the prebuilt multi-arch image (`linux/amd64` + `linux/arm64`) from GitHub Container Registry:
+
+```bash
+docker run --rm ghcr.io/sundi133/pqc-security-suite:latest
+```
+
+Or build locally (builds `pqc-security-suite:latest` and runs the test suite):
+
 ```bash
 docker compose up --build
 ```
 
-This builds `pqc-security-suite:latest` and runs the test suite.
+### Published image tags
+
+| Tag | Published when |
+|---|---|
+| `latest` | every push to `main` that passes CI |
+| `sha-<short sha>` | every published commit (immutable, use this to pin) |
+| `1.2.3`, `1.2` | pushing a git tag `v1.2.3` |
+
+Images are only pushed after the full test suite and TLS interop check pass on both architectures, and carry SLSA provenance and an SBOM attestation (`docker buildx imagetools inspect ghcr.io/sundi133/pqc-security-suite:latest --format '{{ json .SBOM }}'`).
+
+To have the Surgeon sandbox use the published image instead of a local build:
+
+```bash
+export PQC_SANDBOX_IMAGE=ghcr.io/sundi133/pqc-security-suite:latest
+```
 
 ## Testing
 
