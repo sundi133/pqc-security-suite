@@ -188,11 +188,13 @@ def render_plan(cbom: dict, endpoints: list[dict], patches: list[dict], rejected
 # --------------------------------------------------------------------------- signing
 def load_or_create_signing_key(path: str | None, sig_alg: str) -> tuple[bytes, bytes, str]:
     """Return (public_key, secret_key, persistence). A persistent key lets auditors pin the prover identity."""
+    from src.agility.engine import _oqs_sig_name
+    oqs_alg = _oqs_sig_name(sig_alg)
     if path:
         sk_path, pk_path = Path(path), Path(str(path) + ".pub")
         if sk_path.exists() and pk_path.exists():
             return bytes.fromhex(pk_path.read_text().strip()), bytes.fromhex(sk_path.read_text().strip()), "persistent"
-        with oqs.Signature(sig_alg) as s:
+        with oqs.Signature(oqs_alg) as s:
             pk = s.generate_keypair()
             sk = s.export_secret_key()
         sk_path.parent.mkdir(parents=True, exist_ok=True)
@@ -201,13 +203,14 @@ def load_or_create_signing_key(path: str | None, sig_alg: str) -> tuple[bytes, b
             fh.write(sk.hex())
         pk_path.write_text(pk.hex())
         return pk, sk, "persistent"
-    with oqs.Signature(sig_alg) as s:
+    with oqs.Signature(oqs_alg) as s:
         pk = s.generate_keypair()
         return pk, s.export_secret_key(), "ephemeral"
 
 
 def sign_bundle(out: Path, bundle: dict, sig_alg: str, signing_key: str | None,
                 keys: tuple[bytes, bytes, str] | None = None) -> dict:
+    from src.agility.engine import _oqs_sig_name
     pk, sk, persistence = keys or load_or_create_signing_key(signing_key, sig_alg)
     bundle["signer"] = {
         "algorithm": sig_alg,
@@ -215,7 +218,7 @@ def sign_bundle(out: Path, bundle: dict, sig_alg: str, signing_key: str | None,
         "key_persistence": persistence,
     }
     payload = json.dumps(bundle, sort_keys=True, indent=2).encode()
-    with oqs.Signature(sig_alg, sk) as s:
+    with oqs.Signature(_oqs_sig_name(sig_alg), sk) as s:
         signature = s.sign(payload)
     (out / "proof-bundle.json").write_bytes(payload)
     (out / "proof-bundle.sig").write_bytes(signature)
@@ -226,6 +229,7 @@ def sign_bundle(out: Path, bundle: dict, sig_alg: str, signing_key: str | None,
 
 def verify_audit_pack(pack_dir: str, pinned_pubkey_hex: str | None = None) -> dict:
     """Check the ML-DSA signature and every artifact hash recorded in the proof bundle."""
+    from src.agility.engine import _oqs_sig_name
     out = Path(pack_dir)
     payload = (out / "proof-bundle.json").read_bytes()
     bundle = json.loads(payload)
@@ -233,7 +237,7 @@ def verify_audit_pack(pack_dir: str, pinned_pubkey_hex: str | None = None) -> di
     shipped_pk = bytes.fromhex((out / "prover-mldsa-pk.hex").read_text().strip())
     pk = bytes.fromhex(pinned_pubkey_hex.strip()) if pinned_pubkey_hex else shipped_pk
     alg = bundle["signer"]["algorithm"]
-    with oqs.Signature(alg) as s:
+    with oqs.Signature(_oqs_sig_name(alg)) as s:
         sig_ok = s.verify(payload, signature, pk)
     problems = []
     if not sig_ok:

@@ -27,13 +27,15 @@ def scan_aws_kms(region: str = "us-east-1") -> list[CryptoFinding]:
                     )
                 )
             elif spec.startswith(("ML_DSA", "ML_KEM", "SYMMETRIC_DEFAULT")):
+                from src.cbom.semantic import _pq_level
+                lvl = 5 if spec == "SYMMETRIC_DEFAULT" else _pq_level(spec)
                 findings.append(
                     CryptoFinding(
                         source="aws_kms",
                         location=arn,
                         algorithm=spec,
                         primitive="kem" if "KEM" in spec else ("signature" if "DSA" in spec else "ae"),
-                        nist_quantum_level=3,
+                        nist_quantum_level=lvl,
                         exposure="data_at_rest",
                         data_ttl_years=15,
                         remediation_hint="Compliant with NIST PQC / 256-bit symmetric standards",
@@ -44,6 +46,8 @@ def scan_aws_kms(region: str = "us-east-1") -> list[CryptoFinding]:
 
 def scan_k8s_mtls_secrets(namespace: str = "default") -> list[CryptoFinding]:
     from kubernetes import client, config
+    from src.cbom.semantic import _pq_level
+    from src.redteam.tls_probe import PQ_SIG_OIDS
     try:
         config.load_incluster_config()  # running as a Pod / Job inside the cluster
     except config.ConfigException:
@@ -55,6 +59,24 @@ def scan_k8s_mtls_secrets(namespace: str = "default") -> list[CryptoFinding]:
             continue
         cert_pem = base64.b64decode(secret.data["tls.crt"])
         cert = x509.load_pem_x509_certificate(cert_pem)
+        oid = cert.public_key_algorithm_oid.dotted_string
+        pq_alg = PQ_SIG_OIDS.get(oid)
+        if pq_alg:
+            sig_pq = cert.signature_algorithm_oid.dotted_string in PQ_SIG_OIDS
+            lvl = _pq_level(pq_alg) if sig_pq else 0
+            findings.append(
+                CryptoFinding(
+                    source="k8s_mtls",
+                    location=f"k8s://{namespace}/{secret.metadata.name}",
+                    algorithm=pq_alg,
+                    primitive="signature",
+                    nist_quantum_level=lvl,
+                    exposure="internal",
+                    data_ttl_years=7,
+                    remediation_hint="Quantum-safe (FIPS 204/205)" if lvl > 0 else "Leaf key is PQC but signed by a classical CA; migrate issuer chain",
+                )
+            )
+            continue
         pub_key = cert.public_key()
         if isinstance(pub_key, (rsa.RSAPublicKey, ec.EllipticCurvePublicKey)):
             alg = f"RSA-{pub_key.key_size}" if isinstance(pub_key, rsa.RSAPublicKey) else f"ECC-{pub_key.curve.name}"

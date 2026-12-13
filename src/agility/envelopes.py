@@ -9,17 +9,35 @@ class VersionedEnvelopeManager:
     """
     Backward-compatible ciphertext envelope manager for data-at-rest migrations.
     - v1 (legacy): RSA-OAEP-SHA256 (read-only / decrypt supported for existing rows/files)
-    - v2 (current): Hybrid X25519 + ML-KEM + AES-256-GCM via CryptoAgileEngine
+    - v2 (current): Hybrid X25519 + ML-KEM + AES-256-GCM via CryptoAgileEngine with
+      authenticated envelope headers (AAD) and multi-key rotation via `keyring`.
     """
 
-    def __init__(self, engine: CryptoAgileEngine, active_key_id: str, pqc_keys: dict, legacy_rsa_sk=None):
+    def __init__(
+        self,
+        engine: CryptoAgileEngine,
+        active_key_id: str,
+        pqc_keys: dict,
+        legacy_rsa_sk=None,
+        keyring: dict[str, dict] | None = None,
+    ):
         self.engine = engine
         self.active_key_id = active_key_id
         self.pqc_keys = pqc_keys
         self.legacy_rsa_sk = legacy_rsa_sk
+        self.keyring: dict[str, dict] = {**(keyring or {}), active_key_id: pqc_keys}
+
+    @staticmethod
+    def _header_aad(version: int, key_id: str, alg: str, hybrid: bool) -> bytes:
+        return json.dumps(
+            {"version": version, "key_id": key_id, "alg": alg, "hybrid": bool(hybrid)},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
 
     def encrypt_v2(self, plaintext: bytes) -> str:
-        bundle = self.engine.hybrid_encrypt(self.pqc_keys, plaintext)
+        aad = self._header_aad(2, self.active_key_id, self.engine.kem_alg, self.engine.hybrid)
+        bundle = self.engine.hybrid_encrypt(self.pqc_keys, plaintext, aad=aad)
         envelope = {
             "version": 2,
             "key_id": self.active_key_id,
@@ -37,6 +55,10 @@ class VersionedEnvelopeManager:
         version = env.get("version")
 
         if version == 2:
+            key_id = env.get("key_id", self.active_key_id)
+            keys = self.keyring.get(key_id)
+            if keys is None:
+                raise ValueError(f"Unknown key_id in v2 envelope: {key_id!r}")
             bundle = {
                 "alg": env["alg"],
                 "hybrid": env["hybrid"],
@@ -45,7 +67,8 @@ class VersionedEnvelopeManager:
                 "nonce": base64.b64decode(env["nonce"]),
                 "ciphertext": base64.b64decode(env["ciphertext"]),
             }
-            return self.engine.hybrid_decrypt(self.pqc_keys, bundle)
+            aad = self._header_aad(2, key_id, env["alg"], env["hybrid"])
+            return self.engine.hybrid_decrypt(keys, bundle, aad=aad)
 
         if version == 1:
             if self.legacy_rsa_sk is None:
@@ -64,7 +87,12 @@ class VersionedEnvelopeManager:
 
     def needs_reencryption(self, envelope_json: str) -> bool:
         env = json.loads(envelope_json)
-        return env.get("version", 0) < 2 or env.get("alg") != self.engine.kem_alg
+        return (
+            env.get("version", 0) < 2
+            or env.get("alg") != self.engine.kem_alg
+            or bool(env.get("hybrid", False)) != bool(self.engine.hybrid)
+            or env.get("key_id") != self.active_key_id
+        )
 
     def reencrypt_if_needed(self, envelope_json: str) -> tuple[str, bool]:
         if not self.needs_reencryption(envelope_json):

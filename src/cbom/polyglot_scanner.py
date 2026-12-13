@@ -58,8 +58,8 @@ PQ_RULES_GO = [
     _pq("go-pq-tls", r"\btls\.(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024)\b", "{1}", "key-agree"),
 ]
 PQ_RULES_PY = [
-    _pq("py-oqs-kem", r"oqs\.KeyEncapsulation\(\s*['\"](ML-KEM-\d+|Kyber\d+)['\"]", "{1}", "kem"),
-    _pq("py-oqs-sig", r"oqs\.Signature\(\s*['\"](ML-DSA-\d+|SLH-DSA[\w-]*|Falcon-\d+)['\"]", "{1}", "signature"),
+    _pq("py-oqs-kem", r"oqs\.KeyEncapsulation\(\s*['\"](ML-KEM-\d+)['\"]", "{1}", "kem"),
+    _pq("py-oqs-sig", r"oqs\.Signature\(\s*['\"](ML-DSA-\d+|SLH-DSA[\w-]*|FN-DSA-\d+|Falcon-\d+)['\"]", "{1}", "signature"),
 ]
 PQ_RULES_CONFIG = [
     _pq("config-pq-groups", r"^\s*(?:ssl_ecdh_curve|Groups|Curves|ssl-default-bind-curves|ecdh_curves\s*:|"
@@ -183,8 +183,14 @@ for _exts, _lang, _rules in [
 _PQ_BY_RULESET = {id(JAVA_RULES): PQ_RULES_JVM, id(GO_RULES): PQ_RULES_GO, id(CONFIG_RULES): PQ_RULES_CONFIG}
 
 
-_PQ_LEVELS = {"ML-KEM-512": 1, "ML-KEM-768": 3, "ML-KEM-1024": 5, "MLKEM1024": 5, "ML-DSA-44": 2, "ML-DSA-65": 3,
-              "ML-DSA-87": 5}
+_PQ_LEVELS = {
+    "ML-KEM-512": 1, "ML-KEM-768": 3, "ML-KEM-1024": 5, "MLKEM1024": 5,
+    "ML-DSA-44": 2, "ML-DSA-65": 3, "ML-DSA-87": 5,
+    "SLH-DSA-SHA2-128": 1, "SLH-DSA-SHAKE-128": 1,
+    "SLH-DSA-SHA2-192": 3, "SLH-DSA-SHAKE-192": 3,
+    "SLH-DSA-SHA2-256": 5, "SLH-DSA-SHAKE-256": 5,
+    "FN-DSA-512": 1, "FALCON-512": 1, "FN-DSA-1024": 5, "FALCON-1024": 5,
+}
 
 
 def _level_for(alg: str, rule: Rule) -> int:
@@ -261,6 +267,8 @@ _PEM_HEADER = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
 def scan_certificate_file(data: bytes, rel_path: str) -> list[CryptoFinding]:
     """Identify the public-key algorithm of certificates / keys. Private key bytes are never stored or emitted."""
     from cryptography.hazmat.primitives.serialization import load_der_public_key, load_pem_private_key, load_pem_public_key
+    from src.cbom.semantic import _pq_level
+    from src.redteam.tls_probe import PQ_SIG_OIDS
 
     findings = []
     blocks = list(_PEM_HEADER.finditer(data))
@@ -278,10 +286,18 @@ def scan_certificate_file(data: bytes, rel_path: str) -> list[CryptoFinding]:
     for label, blob in items:
         family = None
         note = label
+        pq_level = 0
         try:
             if label in ("CERTIFICATE", "DER"):
                 cert = x509.load_pem_x509_certificate(blob) if label == "CERTIFICATE" else x509.load_der_x509_certificate(blob)
-                family = _key_family(cert.public_key())
+                oid = cert.public_key_algorithm_oid.dotted_string
+                pq_alg = PQ_SIG_OIDS.get(oid)
+                if pq_alg:
+                    family = (pq_alg, "signature")
+                    sig_pq = cert.signature_algorithm_oid.dotted_string in PQ_SIG_OIDS
+                    pq_level = _pq_level(pq_alg) if sig_pq else 0
+                else:
+                    family = _key_family(cert.public_key())
                 note = f"certificate subject={cert.subject.rfc4514_string()[:80]} expires={cert.not_valid_after_utc.date()}"
             elif label == "PUBLIC KEY":
                 family = _key_family(load_pem_public_key(blob))
@@ -301,16 +317,18 @@ def scan_certificate_file(data: bytes, rel_path: str) -> list[CryptoFinding]:
         if family is None and "PRIVATE KEY" not in label:
             continue
         alg, prim = family or ("UNKNOWN-KEY", "pke")
+        hint = (PQ_DONE if pq_level > 0 else
+                "Re-issue with ML-DSA (or a hybrid/composite certificate) and rotate; "
+                "remove private keys from source control")
         findings.append(CryptoFinding(
             source="certificate",
             location=rel_path,
             algorithm=alg,
             primitive=prim,
-            nist_quantum_level=0,
+            nist_quantum_level=pq_level,
             exposure="external" if label == "CERTIFICATE" else "internal",
             data_ttl_years=5,
-            remediation_hint="Re-issue with ML-DSA (or a hybrid/composite certificate) and rotate; "
-                             "remove private keys from source control",
+            remediation_hint=hint,
             detector="pem-parser",
             evidence=note[:200],
         ))

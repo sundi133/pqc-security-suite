@@ -18,10 +18,28 @@ CLASSICAL_GROUP = "X25519"
 EXTRA_PQ_GROUPS = ("SecP256r1MLKEM768", "SecP384r1MLKEM1024")
 _TRANSCRIPT_LIMIT = 6000
 _PEM_CERT = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
-# FIPS 204 ML-DSA and FIPS 205 SLH-DSA public-key OIDs (NIST CSOR 2.16.840.1.101.3.4.3.x)
-PQ_SIG_OIDS = {"2.16.840.1.101.3.4.3.17": "ML-DSA-44", "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
-               "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
-               **{f"2.16.840.1.101.3.4.3.{n}": "SLH-DSA" for n in range(20, 32)}}
+# FIPS 204 ML-DSA, FIPS 205 SLH-DSA (NIST CSOR 2.16.840.1.101.3.4.3.x), SP 800-208 LMS/HSS,
+# and IETF LAMPS composite ML-DSA signature OIDs (1.3.6.1.5.5.7.6.x)
+PQ_SIG_OIDS = {
+    "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
+    "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+    "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+    "2.16.840.1.101.3.4.3.20": "SLH-DSA-SHA2-128s",
+    "2.16.840.1.101.3.4.3.21": "SLH-DSA-SHA2-128f",
+    "2.16.840.1.101.3.4.3.22": "SLH-DSA-SHA2-192s",
+    "2.16.840.1.101.3.4.3.23": "SLH-DSA-SHA2-192f",
+    "2.16.840.1.101.3.4.3.24": "SLH-DSA-SHA2-256s",
+    "2.16.840.1.101.3.4.3.25": "SLH-DSA-SHA2-256f",
+    "2.16.840.1.101.3.4.3.26": "SLH-DSA-SHAKE-128s",
+    "2.16.840.1.101.3.4.3.27": "SLH-DSA-SHAKE-128f",
+    "2.16.840.1.101.3.4.3.28": "SLH-DSA-SHAKE-192s",
+    "2.16.840.1.101.3.4.3.29": "SLH-DSA-SHAKE-192f",
+    "2.16.840.1.101.3.4.3.30": "SLH-DSA-SHAKE-256s",
+    "2.16.840.1.101.3.4.3.31": "SLH-DSA-SHAKE-256f",
+    "1.2.840.113549.1.9.16.3.17": "HSS-LMS",
+    **{f"1.3.6.1.5.5.7.6.{n}": "Composite-ML-DSA" for n in range(37, 55)},
+}
+_PQ_CERT_PREFIXES = ("ML-DSA", "SLH-DSA", "HSS-LMS", "Composite-ML-DSA")
 
 
 def _run_openssl_probe(host: str, port: int, group: str | None, timeout: int = 8, servername: str | None = None,
@@ -119,6 +137,8 @@ def analyze_chain(pems: list[str]) -> list[dict]:
         sig_alg = PQ_SIG_OIDS.get(sig_oid.dotted_string) or getattr(sig_oid, "_name", sig_oid.dotted_string)
         not_after = cert.not_valid_after_utc
         cn = cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+        key_pq = key_alg.startswith(_PQ_CERT_PREFIXES)
+        sig_pq = sig_alg.startswith(_PQ_CERT_PREFIXES)
         chain.append({
             "position": pos,
             "role": "leaf" if pos == 0 else ("root" if cert.subject == cert.issuer else "intermediate"),
@@ -126,7 +146,7 @@ def analyze_chain(pems: list[str]) -> list[dict]:
             "key_algorithm": key_alg,
             "signature_algorithm": sig_alg,
             "not_after": not_after.date().isoformat(),
-            "quantum_vulnerable": not key_alg.startswith(("ML-DSA", "SLH-DSA")),
+            "quantum_vulnerable": not (key_pq and sig_pq),
             "valid_past_2030": not_after.year >= 2030,
         })
     return chain
@@ -182,11 +202,18 @@ def probe_endpoint_pqc(host: str, port: int = 443, origin: str | None = None,
         remediation = "Verify endpoint reachability and enforce TLS 1.3 minimum."
 
     target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    active_cipher = pqc_res["cipher"] if _is_pqc(pqc_res) else (
+        classical_res["cipher"] if classical_res["connected"] else (tls12_res["cipher"] if tls12_res else "NONE")
+    )
+    cipher_u = active_cipher.upper()
+    cipher_cnsa2 = ("AES_256" in cipher_u or "AES256" in cipher_u) and ("SHA384" in cipher_u or "SHA512" in cipher_u)
     result = {
         "target": target,
         "protocol": f"starttls-{starttls}" if starttls else "tls",
         "verdict": verdict,
         "key_exchange": pqc_res["negotiated_group"] if _is_pqc(pqc_res) else classical_res["negotiated_group"],
+        "cipher": active_cipher,
+        "symmetric_cnsa2_compliant": cipher_cnsa2 if active_cipher != "NONE" else False,
         "pqc_probe": pqc_res,
         "classical_probe": classical_res,
         "remediation": remediation,

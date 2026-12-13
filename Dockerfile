@@ -83,7 +83,7 @@ kems = set(oqs.get_enabled_kem_mechanisms())
 sigs = set(oqs.get_enabled_sig_mechanisms())
 for alg in ("ML-KEM-768", "ML-KEM-1024"):
     assert alg in kems, f"{alg} missing from liboqs build"
-for alg in ("ML-DSA-65", "ML-DSA-87"):
+for alg in ("ML-DSA-65", "ML-DSA-87", "SLH_DSA_PURE_SHA2_128F"):
     assert alg in sigs, f"{alg} missing from liboqs build"
 print(f"liboqs {oqs.oqs_version()} / liboqs-python {oqs.oqs_python_version()} OK")
 EOF

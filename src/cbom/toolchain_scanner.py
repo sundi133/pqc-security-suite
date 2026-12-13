@@ -18,7 +18,8 @@ from pathlib import Path
 
 from src.cbom.ast_scanner import CryptoFinding
 
-GO_MIN, JAVA_MIN = (1, 24), 24
+GO_MIN, JAVA_MIN, NODE_MIN = (1, 24), 24, 24
+NODE_IMAGE = re.compile(r"(?:^|/)node:(\d+)(?:\b|[.-])")
 OPENSSL_OLD_IMAGES = [
     # (regex on the image reference, label)
     (r"(?:^|/)(?:debian|python|node|golang|openjdk|eclipse-temurin|ruby|php|nginx|httpd|postgres|redis|rust|maven|gradle)"
@@ -37,7 +38,8 @@ TOOLCHAIN_FILENAMES = {"go.mod", "pom.xml", "build.gradle", "build.gradle.kts", 
 
 def is_toolchain_file(path: Path) -> bool:
     n = path.name
-    return n in TOOLCHAIN_FILENAMES or n.startswith(("Dockerfile.", "Containerfile.")) or n.endswith(".dockerfile")
+    nl = n.lower()
+    return n in TOOLCHAIN_FILENAMES or nl.startswith(("dockerfile.", "containerfile.")) or nl.endswith(".dockerfile")
 
 
 def _finding(rel, line_no, alg, hint, evidence, detector) -> CryptoFinding:
@@ -83,4 +85,10 @@ def scan_toolchain(text: str, rel: str, name: str) -> list[CryptoFinding]:
                                     f"{label}: no ML-KEM in system OpenSSL. Rebase on an OpenSSL 3.5+ image "
                                     "(Debian 13 trixie, Alpine 3.22+, Ubuntu 25.10+) so TLS can negotiate X25519MLKEM768",
                                     line, "toolchain-base-image"))
+            nm = NODE_IMAGE.search(image)
+            if nm and int(nm.group(1)) < NODE_MIN:
+                out.append(_finding(rel, no, f"Node-{nm.group(1)} (bundled OpenSSL < 3.5)",
+                                    f"Node.js {nm.group(1)} statically bundles OpenSSL 3.0 (no native ML-KEM TLS even on "
+                                    "Debian 13/Alpine 3.22). Upgrade to Node.js 24+ (OpenSSL 3.5+)",
+                                    line, "toolchain-node"))
     return out
