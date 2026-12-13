@@ -117,10 +117,18 @@ def probe_ssh_kex(host: str, port: int = 22, timeout: float = 8.0, include_trans
     mlkem = [k for k in kex if k in MLKEM_KEX]
     sntrup = [k for k in kex if k in SNTRUP_KEX]
     classical = [k for k in kex if k not in MLKEM_KEX | SNTRUP_KEX and not k.startswith(("ext-info", "kex-strict"))]
+    pq_preferred = bool(mlkem) and (not classical or kex.index(mlkem[0]) < kex.index(classical[0]))
+    ciphers = sorted(set(algs.get("encryption_c2s", []) + algs.get("encryption_s2c", [])))
+    macs = sorted(set(algs.get("mac_c2s", []) + algs.get("mac_s2c", [])))
+    weak_sym = [c for c in ciphers if any(w in c.lower() for w in ("aes128", "3des", "arcfour", "blowfish", "cast128"))]
+    weak_mac = [m for m in macs if any(w in m.lower() for w in ("sha1", "md5"))]
     if mlkem:
         verdict = "SSH_PQ_HYBRID_READY"
         remediation = ("ML-KEM hybrid key exchange offered. Put it first in KexAlgorithms and drop classical-only "
                        "methods once all clients support it.")
+        if not pq_preferred:
+            remediation = ("ML-KEM hybrid is offered AFTER classical KEX algorithms; move mlkem768x25519-sha256 "
+                           "first in KexAlgorithms so clients prefer post-quantum negotiation.")
     elif sntrup:
         verdict = "SSH_PQ_NON_NIST"
         remediation = ("Only sntrup761x25519 is offered: post-quantum, but not FIPS 203. Upgrade to OpenSSH 9.9+ "
@@ -136,7 +144,9 @@ def probe_ssh_kex(host: str, port: int = 22, timeout: float = 8.0, include_trans
         "server_banner": banner.decode("ascii", "replace")[:120],
         "key_exchange": (mlkem or sntrup or classical or ["NONE"])[0],
         "pq_kex_offered": mlkem + sntrup,
+        "pq_preferred": pq_preferred,
         "classical_kex_offered": classical,
+        "weak_symmetric_offered": weak_sym + weak_mac,
         "host_key_algorithms": algs["server_host_key_algorithms"],
         "pq_host_keys": False,  # no standardized ML-DSA SSH host keys yet; authentication stays classical
         "remediation": remediation,

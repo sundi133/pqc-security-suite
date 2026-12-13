@@ -465,7 +465,8 @@ def python_model(text: str, rel: str) -> FileModel | None:
                 callee = dotted(child.func)
                 if callee:
                     strings = [a.value for a in ast.walk(child) if isinstance(a, ast.Constant) and isinstance(a.value, str)]
-                    tokens = [n.id for a in child.args for n in ast.walk(a) if isinstance(n, ast.Name)]
+                    arg_nodes = list(child.args) + [kw.value for kw in child.keywords]
+                    tokens = [n.id for a in arg_nodes for n in ast.walk(a) if isinstance(n, ast.Name)]
                     strings += [m.constants[t] for t in tokens if t in m.constants]
                     m.calls.append(Call(callee=callee, resolved=resolve(callee, m.imports), line=child.lineno,
                                         func=func, strings=strings[:30], tokens=tokens[:30]))
@@ -481,13 +482,19 @@ SIG_HINT = "Migrate signatures to ML-DSA-65 (FIPS 204); plan dual-signing during
 PKE_HINT = "Replace RSA encryption with hybrid ML-KEM-768 + AES-256-GCM envelopes"
 JWT_HINT = "Plan ML-DSA token signing (JOSE ML-DSA-65) with dual-published keys; upgrade the JWT library"
 TLS_HINT = "Enable the hybrid X25519MLKEM768 group and require TLS 1.3"
+SYM_HINT = "Grover / weak symmetric cipher: migrate to AES-256-GCM (CNSA 2.0) or ChaCha20-Poly1305"
+HASH_HINT = "Weak / Grover-vulnerable hash: migrate to SHA-384 or SHA-512 (CNSA 2.0) or SHA3-256/384/512"
+DRAFT_HINT = "Pre-standard PQC draft (not wire-compatible with FIPS 203/204/205): migrate to ML-KEM / ML-DSA / SLH-DSA"
 PQ_DONE = "Quantum-safe (FIPS 203/204/205): keep, and track parameter-set policy"
 
-PQ_RE = re.compile(r"(?i)ml[-_]?kem|ml[-_]?dsa|slh[-_]?dsa|kyber|dilithium|falcon|sphincs|frodo|\bhqc\b|mceliece")
+PQ_RE = re.compile(r"(?i)ml[-_]?kem|ml[-_]?dsa|slh[-_]?dsa|fn[-_]?dsa|falcon|frodo|\bhqc\b|mceliece|\b(?:lms|hss|xmss)\b")
+DRAFT_PQ_RE = re.compile(r"(?i)(?:x25519)?kyber\d*(?:draft\d*)?|\bdilithium\d*\b|sphincs\+?")
 VULN_RE = re.compile(r"(?i)rsa|ecdsa|ecdh|^ec$|^ecc$|dsa|^dh$|diffie|x25519|x448|ed25519|ed448|eddsa|xdh|secp\d|"
                      r"prime\d{3}v1|^p-?\d{3}$|brainpool|curve25519|ecies")
-JWT_ALG = re.compile(r"^(RS|ES|PS)(256|384|512)$")
-_PQ_LEVEL = {"512": 1, "768": 3, "1024": 5, "44": 2, "65": 3, "87": 5}
+WEAK_SYM_RE = re.compile(r"(?i)\b(?:aes[-_]?128|desede|3des|tripledes|rc4|arcfour|blowfish|rc2)\b|^des(?:/|$)")
+WEAK_HASH_RE = re.compile(r"(?i)^(?:md5|sha[-_]?1)$|\b(?:md5|sha[-_]?1)\b")
+JWT_ALG = re.compile(r"^(RS|ES|PS)(256|384|512)$|^EdDSA$")
+_PQ_LEVEL = {"512": 1, "768": 3, "1024": 5, "44": 2, "65": 3, "87": 5, "128": 1, "192": 3, "256": 5}
 
 
 @dataclass(frozen=True)
@@ -500,7 +507,7 @@ class Api:
     ttl: int = 10
     hint: str = KEM_HINT
     arg: str = ""             # "" = none, "vuln" = an argument must be quantum-vulnerable, "pq" = must be PQC,
-    #                           "any" = vulnerable -> finding, PQC -> safe asset
+    #                           "any" = vulnerable -> finding, PQC -> safe asset, "sym" / "hash" = Grover checks
     level: int = 0            # > 0: the API itself is post-quantum
 
 
@@ -513,7 +520,8 @@ CATALOG = [
     _a("jvm", r"(?:^|\.)(?:KeyPairGenerator|KeyFactory)\.getInstance$", "{arg}", "pke", arg="any"),
     _a("jvm", r"(?:^|\.)KeyAgreement\.getInstance$", "{arg}", "key-agree", arg="any"),
     _a("jvm", r"(?:^|\.)Signature\.getInstance$", "{arg}", "signature", hint=SIG_HINT, arg="any"),
-    _a("jvm", r"(?:^|\.)Cipher\.getInstance$", "{arg}", "pke", "data_at_rest", 15, PKE_HINT, arg="vuln"),
+    _a("jvm", r"(?:^|\.)Cipher\.getInstance$", "{arg}", "pke", "data_at_rest", 15, PKE_HINT, arg="vuln_or_sym"),
+    _a("jvm", r"(?:^|\.)MessageDigest\.getInstance$", "{arg}", "hash", "internal", 5, HASH_HINT, arg="hash"),
     _a("jvm", r"(?:^|\.)KEM\.getInstance$", "{arg}", "kem", arg="any"),
     _a("jvm", r"^new (?:[\w.]+\.)?(RSAKeyGenParameterSpec|RSAPublicKeySpec|RSAPrivateKeySpec|RSAPrivateCrtKeySpec)$",
        "RSA", "pke"),
@@ -529,8 +537,9 @@ CATALOG = [
        r"DSAKeyPairGenerator|DsaKeyPairGenerator|Ed25519KeyPairGenerator|Ed25519Signer|X25519Agreement|"
        r"X25519KeyPairGenerator)$", "BC-{1}", "key-agree"),
     _a("jvm,cs", r"^new (?:[\w.]+\.)?(MLKEMKeyPairGenerator|MLKemKeyPairGenerator|MLKEMGenerator|MLKemGenerator|"
-       r"MLKEMExtractor|MLKemExtractor|MLDSASigner|MLDsaSigner|MLDSAKeyPairGenerator|MLDsaKeyPairGenerator|"
-       r"SLHDSASigner|SlhDsaSigner)$", "{1}", "kem", hint=PQ_DONE, level=3),
+       r"MLKEMExtractor|MLKemExtractor)$", "{1}", "kem", hint=PQ_DONE, level=3),
+    _a("jvm,cs", r"^new (?:[\w.]+\.)?(MLDSASigner|MLDsaSigner|MLDSAKeyPairGenerator|MLDsaKeyPairGenerator|"
+       r"SLHDSASigner|SlhDsaSigner|LMSSigner|HSSSigner|XMSSSigner)$", "{1}", "signature", hint=PQ_DONE, level=3),
     _a("jvm", r"(?:^|\.)KeyTemplates\.get$", "Tink-{arg}", "pke", arg="vuln"),
     _a("jvm", r"(?:^|\.)NimbusJwtDecoder\.withPublicKey$", "JWT-RSA", "signature", "external", 3, JWT_HINT),
     _a("jvm", r"(?:^|\.)RsaKeyConverters\.\w+$", "RSA", "pke"),
@@ -550,9 +559,13 @@ CATALOG = [
        "Certificates are signed with a classical key; plan ML-DSA/composite issuance once your CA supports it"),
     _a("go", r"(?:^|[/.])ssh\.(NewSignerFromKey|NewSignerFromSigner|ParsePrivateKey|ParsePrivateKeyWithPassphrase)$",
        "SSH-key", "signature", "internal", 5, "SSH keys/host keys are classical; enable mlkem768x25519 KEX"),
+    _a("go", r"(?:^|[/.])(md5|sha1)\.(New|Sum)$", "{1}", "hash", "internal", 5, HASH_HINT),
+    _a("go", r"(?:^|[/.])des\.(NewCipher|NewTripleDESCipher)$", "DES-{1}", "block-cipher", "data_at_rest", 10, SYM_HINT),
+    _a("go", r"(?:^|[/.])rc4\.NewCipher$", "RC4", "stream-cipher", "data_at_rest", 10, SYM_HINT),
     _a("go", r"(?:^|[/.])mlkem\.(GenerateKey|NewEncapsulationKey|NewDecapsulationKey)(768|1024)$", "ML-KEM-{2}", "kem",
        hint=PQ_DONE, level=3),
-    _a("go", r"(?:^|[/.])(mlkem768|mlkem1024|mldsa44|mldsa65|mldsa87)\.\w+$", "{1}", "kem", hint=PQ_DONE, level=3),
+    _a("go", r"(?:^|[/.])(mlkem768|mlkem1024)\.\w+$", "{1}", "kem", hint=PQ_DONE, level=3),
+    _a("go", r"(?:^|[/.])(mldsa44|mldsa65|mldsa87)\.\w+$", "{1}", "signature", hint=PQ_DONE, level=3),
     # ---------------------------------------------------------------- JavaScript / TypeScript
     _a("js", r"(?:^|\.)crypto\.(generateKeyPair|generateKeyPairSync)$", "{arg}", "pke", arg="any"),
     _a("js", r"(?:^|\.)(createDiffieHellman|getDiffieHellman|createDiffieHellmanGroup)$", "DH", "key-agree"),
@@ -560,6 +573,9 @@ CATALOG = [
     _a("js", r"(?:^|\.)crypto\.(publicEncrypt|privateDecrypt|privateEncrypt|publicDecrypt)$", "RSA-{1}", "pke",
        "data_at_rest", 15, PKE_HINT),
     _a("js", r"(?:^|\.)crypto\.(createSign|createVerify)$", "{arg}", "signature", hint=SIG_HINT, arg="vuln"),
+    _a("js", r"(?:^|\.)crypto\.(createCipheriv|createDecipheriv)$", "{arg}", "block-cipher", "data_at_rest", 10,
+       SYM_HINT, arg="sym"),
+    _a("js", r"(?:^|\.)crypto\.createHash$", "{arg}", "hash", "internal", 5, HASH_HINT, arg="hash"),
     _a("js", r"(?:^|\.)subtle\.(generateKey|importKey|sign|verify|encrypt|decrypt|deriveKey|deriveBits|wrapKey|unwrapKey)$",
        "WebCrypto-{arg}", "pke", arg="any"),
     _a("js", r"(?:^|\.)pki\.rsa\.(generateKeyPair|setPublicKey|setPrivateKey)$", "RSA", "pke"),
@@ -570,16 +586,19 @@ CATALOG = [
     _a("js", r"^@noble/curves/[\w/.-]*?\.(secp256k1|p256|p384|p521|ed25519|ed448|x25519|x448)\.\w+(\.\w+)?$", "{1}",
        "signature", hint=SIG_HINT),
     _a("js", r"^openpgp\.(generateKey|encrypt|sign)$", "OpenPGP-{arg}", "pke", "data_at_rest", 15, PKE_HINT, arg="vuln"),
-    _a("js", r"^@noble/post-quantum/[\w/.-]*?\.(ml_kem\d+|ml_dsa\d+|slh_dsa\w+)\.\w+$", "{1}", "kem", hint=PQ_DONE,
-       level=3),
+    _a("js", r"^@noble/post-quantum/[\w/.-]*?\.(ml_kem\d+)\.\w+$", "{1}", "kem", hint=PQ_DONE, level=3),
+    _a("js", r"^@noble/post-quantum/[\w/.-]*?\.(ml_dsa\d+|slh_dsa\w+)\.\w+$", "{1}", "signature", hint=PQ_DONE, level=3),
     # ---------------------------------------------------------------- C#
     _a("cs", r"(?:^|\.)(RSA|ECDsa|ECDiffieHellman|DSA)\.Create$", "{1}", "pke"),
+    _a("cs", r"(?:^|\.)(MD5|SHA1)\.Create$", "{1}", "hash", "internal", 5, HASH_HINT),
+    _a("cs", r"(?:^|\.)(DES|TripleDES|RC2)\.Create$", "{1}", "block-cipher", "data_at_rest", 10, SYM_HINT),
     _a("cs", r"^new (?:[\w.]+\.)?(RSACryptoServiceProvider|DSACryptoServiceProvider|RSACng|ECDsaCng|ECDiffieHellmanCng|"
        r"RSAOpenSsl|ECDsaOpenSsl)$", "{1}", "pke"),
     _a("cs", r"\.(GetRSAPrivateKey|GetRSAPublicKey|GetECDsaPrivateKey|GetECDsaPublicKey|GetECDiffieHellmanPrivateKey)$",
        "X509-{1}", "signature", "internal", 5, SIG_HINT),
     _a("cs", r"^new (?:[\w.]+\.)?(RsaSecurityKey|ECDsaSecurityKey)$", "JWT-{1}", "signature", "external", 3, JWT_HINT),
-    _a("cs", r"(?:^|\.)(MLKem|MLDsa|SlhDsa|CompositeMLDsa)\.\w+$", "{1}", "kem", hint=PQ_DONE, level=3),
+    _a("cs", r"(?:^|\.)(MLKem)\.\w+$", "{1}", "kem", hint=PQ_DONE, level=3),
+    _a("cs", r"(?:^|\.)(MLDsa|SlhDsa|CompositeMLDsa)\.\w+$", "{1}", "signature", hint=PQ_DONE, level=3),
     # ---------------------------------------------------------------- Rust
     _a("rust", r"(?:^|::)(?:rsa::)?(RsaPrivateKey|RsaPublicKey)::\w+$", "RSA", "pke"),
     _a("rust", r"(?:^|::)(?:rsa::)?(Oaep|Pkcs1v15Encrypt)::\w+$", "RSA-{1}", "pke", "data_at_rest", 15, PKE_HINT),
@@ -591,8 +610,10 @@ CATALOG = [
     _a("rust", r"(?:^|::)EncodingKey::from_(rsa|ec|ed)_\w+$", "JWT-{1}", "signature", "external", 3, JWT_HINT),
     _a("rust", r"(?:^|::)(Rsa|EcKey|Dsa|Dh)::(generate|private_key_from_pem|public_key_from_pem)\w*$", "OpenSSL-{1}", "pke"),
     _a("rust", r"(?:^|::)PKey::generate_(ed25519|x25519|ed448|x448)$", "{1}", "key-agree"),
-    _a("rust", r"(?:^|::)(MlKem512|MlKem768|MlKem1024|MlDsa44|MlDsa65|MlDsa87)(Params)?::\w+$", "{1}", "kem",
-       hint=PQ_DONE, level=3),
+    _a("rust", r"(?:^|::)(Md5|Sha1)::(new|digest)$", "{1}", "hash", "internal", 5, HASH_HINT),
+    _a("rust", r"(?:^|::)(Aes128|Aes128Gcm|Aes128Cbc)::\w+$", "AES-128", "block-cipher", "data_at_rest", 10, SYM_HINT),
+    _a("rust", r"(?:^|::)(MlKem512|MlKem768|MlKem1024)(Params)?::\w+$", "{1}", "kem", hint=PQ_DONE, level=3),
+    _a("rust", r"(?:^|::)(MlDsa44|MlDsa65|MlDsa87)(Params)?::\w+$", "{1}", "signature", hint=PQ_DONE, level=3),
     # ---------------------------------------------------------------- C / C++ (OpenSSL, mbedTLS, wolfSSL, libsodium, liboqs)
     _a("c", r"^(RSA_generate_key_ex|RSA_generate_key|RSA_new|RSA_public_encrypt|RSA_private_decrypt|RSA_sign|RSA_verify)$",
        "RSA", "pke", hint=PKE_HINT),
@@ -605,6 +626,9 @@ CATALOG = [
     _a("c", r"^EVP_PKEY_CTX_set_rsa_keygen_bits$", "RSA", "pke"),
     _a("c", r"^(SSL_CTX_set1_groups_list|SSL_set1_groups_list|SSL_CTX_set1_curves_list|SSL_set1_curves_list)$",
        "TLS-groups:{arg}", "key-agree", "external", 10, TLS_HINT, arg="groups"),
+    _a("c", r"^(EVP_aes_128_\w+)$", "AES-128", "block-cipher", "data_at_rest", 10, SYM_HINT),
+    _a("c", r"^(EVP_des_\w+|EVP_rc4\w*)$", "{1}", "block-cipher", "data_at_rest", 10, SYM_HINT),
+    _a("c", r"^(EVP_md5|EVP_sha1|MD5_Init|SHA1_Init)$", "{1}", "hash", "internal", 5, HASH_HINT),
     _a("c", r"^(mbedtls_rsa_gen_key|mbedtls_ecdsa_genkey|mbedtls_ecdh_gen_public|mbedtls_ecp_gen_key|"
        r"wc_MakeRsaKey|wc_ecc_make_key|wc_RsaPublicEncrypt|wc_ecc_sign_hash|wc_curve25519_make_key|wc_ed25519_make_key)$",
        "{1}", "pke"),
@@ -612,7 +636,29 @@ CATALOG = [
        "key-agree"),
     _a("c", r"^(crypto_sign_keypair|crypto_sign_detached|crypto_sign)$", "libsodium-Ed25519", "signature",
        hint=SIG_HINT),
-    _a("c", r"^(OQS_KEM_new|OQS_SIG_new)$", "{arg}", "kem", hint=PQ_DONE, arg="pq"),
+    _a("c", r"^OQS_KEM_new$", "{arg}", "kem", hint=PQ_DONE, arg="pq"),
+    _a("c", r"^OQS_SIG_new$", "{arg}", "signature", hint=PQ_DONE, arg="pq"),
+    # ---------------------------------------------------------------- Python (cryptography, PyCryptodome, PyNaCl, paramiko, pyOpenSSL, rsa, ecdsa, hashlib, oqs)
+    _a("python", r"(?:^|\.)(X25519|X448)PrivateKey\.generate$", "{1}", "key-agree"),
+    _a("python", r"(?:^|\.)(Ed25519|Ed448)PrivateKey\.generate$", "{1}", "signature", hint=SIG_HINT),
+    _a("python", r"(?:^|\.)(?:Crypto|Cryptodome)\.PublicKey\.(RSA|ECC|DSA)\.generate$", "{1}", "pke"),
+    _a("python", r"(?:^|\.)(?:Crypto|Cryptodome)\.Cipher\.PKCS1_(OAEP|v1_5)\.new$", "RSA-PKCS1-{1}", "pke",
+       "data_at_rest", 15, PKE_HINT),
+    _a("python", r"(?:^|\.)(?:Crypto|Cryptodome)\.Cipher\.(DES|DES3|ARC4)\.new$", "{1}", "block-cipher",
+       "data_at_rest", 10, SYM_HINT),
+    _a("python", r"(?:^|\.)nacl\.public\.(PrivateKey\.generate|Box|SealedBox)$", "NaCl-X25519", "key-agree"),
+    _a("python", r"(?:^|\.)nacl\.signing\.SigningKey\.generate$", "Ed25519", "signature", hint=SIG_HINT),
+    _a("python", r"(?:^|\.)paramiko\.(RSAKey|ECDSAKey|Ed25519Key|DSSKey)\.generate$", "SSH-{1}", "signature",
+       "internal", 5, SIG_HINT),
+    _a("python", r"(?:^|\.)OpenSSL\.crypto\.PKey\.generate_key$", "PyOpenSSL-Key", "pke"),
+    _a("python", r"(?:^|\.)rsa\.newkeys$", "RSA", "pke"),
+    _a("python", r"(?:^|\.)ecdsa\.SigningKey\.generate$", "ECDSA", "signature", hint=SIG_HINT),
+    _a("python", r"(?:^|\.)hashlib\.(md5|sha1)$", "{1}", "hash", "internal", 5, HASH_HINT),
+    _a("python", r"(?:^|\.)hashlib\.new$", "{arg}", "hash", "internal", 5, HASH_HINT, arg="hash"),
+    _a("python", r"(?:^|\.)hashes\.(MD5|SHA1)$", "{1}", "hash", "internal", 5, HASH_HINT),
+    _a("python", r"(?:^|\.)algorithms\.(TripleDES|ARC4|Blowfish)$", "{1}", "block-cipher", "data_at_rest", 10, SYM_HINT),
+    _a("python", r"(?:^|\.)oqs\.KeyEncapsulation$", "{arg}", "kem", hint=PQ_DONE, arg="pq"),
+    _a("python", r"(?:^|\.)oqs\.Signature$", "{arg}", "signature", hint=PQ_DONE, arg="pq"),
 ]
 # Member references that pin an algorithm without a call (JWT / TLS constants)
 REF_RULES = [
@@ -628,7 +674,14 @@ REF_RULES = [
 
 
 def _pq_level(name: str) -> int:
-    m = re.search(r"(512|768|1024|44|65|87)(?!\d)", name)
+    u = name.upper()
+    if any(k in u for k in ("LMS", "HSS", "XMSS")):
+        return 5
+    # SLH-DSA / HQC use 128/192/256; avoid matching SHA2/SHAKE256 hash prefix by checking after the dash
+    if "SLH" in u or "HQC" in u:
+        m = re.search(r"[-_](128|192|256)(?!\d)", u)
+        return _PQ_LEVEL.get(m.group(1), 3) if m else 3
+    m = re.search(r"(512|768|1024|44|65|87)(?!\d)", u)
     return _PQ_LEVEL.get(m.group(1), 3) if m else 3
 
 
@@ -638,7 +691,10 @@ def _clean(v: str) -> str:
 
 CANON = {"rsa": "RSA", "ec": "EC", "ecdsa": "ECDSA", "ecdh": "ECDH", "dsa": "DSA", "dh": "DH", "ed": "EdDSA",
          "ed25519": "Ed25519", "ed448": "Ed448", "x25519": "X25519", "x448": "X448", "rsa-pss": "RSA-PSS",
-         "rsassa-pkcs1-v1_5": "RSASSA-PKCS1-v1_5", "rsa-oaep": "RSA-OAEP", "ecc": "ECC"}
+         "rsassa-pkcs1-v1_5": "RSASSA-PKCS1-v1_5", "rsa-oaep": "RSA-OAEP", "ecc": "ECC",
+         "md5": "MD5", "sha1": "SHA-1", "sha-1": "SHA-1", "rc4": "RC4", "des": "DES", "des3": "3DES",
+         "tripledes": "3DES", "desede": "3DES", "arc4": "RC4", "arcfour": "RC4", "aes-128-gcm": "AES-128-GCM",
+         "aes-128-cbc": "AES-128-CBC", "aes-128-ctr": "AES-128-CTR", "aes-128-ecb": "AES-128-ECB"}
 
 
 def _fmt(template: str, m: re.Match, arg: str = "") -> str:
@@ -674,20 +730,48 @@ def match_calls(model: FileModel, lines: list[str]) -> list[CryptoFinding]:
                 continue
             det = f"sem-{model.lang}:{re.sub(r'^new ', 'new:', c.callee.rsplit('.', 1)[-1].rsplit('::', 1)[-1])}"
             if api.level:
-                add(c.line, _fmt(api.algorithm, m), api.primitive, api.exposure, api.ttl, PQ_DONE,
-                    _pq_level(_fmt(api.algorithm, m)), det)
+                alg_name = _fmt(api.algorithm, m)
+                add(c.line, alg_name, api.primitive, api.exposure, api.ttl, PQ_DONE,
+                    _pq_level(alg_name), det)
             elif api.arg == "":
                 add(c.line, _fmt(api.algorithm, m), api.primitive, api.exposure, api.ttl, api.hint, 0, det)
             elif api.arg == "groups":
                 for v in c.strings:
                     if PQ_RE.search(v):
-                        add(c.line, _fmt(api.algorithm, m, v), api.primitive, api.exposure, api.ttl, PQ_DONE, 3, det)
+                        add(c.line, _fmt(api.algorithm, m, v), api.primitive, api.exposure, api.ttl, PQ_DONE,
+                            _pq_level(v), det)
+                    elif DRAFT_PQ_RE.search(v):
+                        add(c.line, f"Draft-{_fmt(api.algorithm, m, v)}", api.primitive, api.exposure, api.ttl,
+                            DRAFT_HINT, 0, det)
                     else:
                         add(c.line, _fmt(api.algorithm, m, v), api.primitive, api.exposure, api.ttl, api.hint, 0, det)
                     break
+            elif api.arg == "sym":
+                for v in values:
+                    if WEAK_SYM_RE.search(v):
+                        add(c.line, _fmt(api.algorithm, m, v), "block-cipher", api.exposure, api.ttl, SYM_HINT, 0, det)
+                        break
+            elif api.arg == "hash":
+                for v in values:
+                    if WEAK_HASH_RE.search(v):
+                        add(c.line, _fmt(api.algorithm, m, v), "hash", api.exposure, api.ttl, HASH_HINT, 0, det)
+                        break
+            elif api.arg == "vuln_or_sym":
+                for v in values:
+                    v = _clean(v)
+                    if not PQ_RE.search(v) and VULN_RE.search(v):
+                        add(c.line, _fmt(api.algorithm, m, v), api.primitive, api.exposure, api.ttl, api.hint, 0, det)
+                        break
+                    if WEAK_SYM_RE.search(v):
+                        add(c.line, _fmt(api.algorithm, m, v), "block-cipher", api.exposure, api.ttl, SYM_HINT, 0, det)
+                        break
             else:
                 for v in values:
                     v = _clean(v)
+                    if DRAFT_PQ_RE.search(v) and api.arg in ("any", "pq"):
+                        add(c.line, f"Draft-{_fmt(api.algorithm, m, v)}", api.primitive, api.exposure, api.ttl,
+                            DRAFT_HINT, 0, det)
+                        break
                     if PQ_RE.search(v) and api.arg in ("any", "pq"):
                         add(c.line, _fmt(api.algorithm, m, v), api.primitive, api.exposure, api.ttl, PQ_DONE,
                             _pq_level(v), det)
@@ -704,19 +788,18 @@ def match_calls(model: FileModel, lines: list[str]) -> list[CryptoFinding]:
         for rx, alg, prim, exp, ttl, hint, level in REF_RULES:
             m = rx.search(text)
             if m:
-                add(line, _fmt(alg, m), prim, exp, ttl, hint, level, f"sem-{model.lang}:ref")
+                alg_name = _fmt(alg, m)
+                lvl = _pq_level(alg_name) if level else 0
+                add(line, alg_name, prim, exp, ttl, hint, lvl, f"sem-{model.lang}:ref")
                 break
     return findings
 
 
 def scan_semantic(text: str, rel: str, lang: str) -> tuple[list[CryptoFinding], FileModel | None]:
-    """Semantic findings + the file model (for reachability tracing and mutation). Python returns no findings
-    here (the AST scanner covers it) but does return its model."""
+    """Semantic findings + the file model (for reachability tracing and mutation)."""
     model = extract(text, rel, lang)
     if model is None:
         return [], None
-    if lang == "python":
-        return [], model
     return match_calls(model, text.splitlines()), model
 
 

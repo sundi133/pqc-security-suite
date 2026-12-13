@@ -359,7 +359,9 @@ def test_mosca_and_compliance(monkeypatch):
     assert compliance(kem)["nist_ir_8547"] == "deprecated after 2030, disallowed after 2035"
     assert compliance(CryptoFinding("c", "x", "RSA-4096", "pke", 0))["nist_ir_8547"] == "disallowed after 2035"
     assert compliance(sig)["cnsa2"].startswith("2030 if used for software/firmware signing")
-    assert compliance(CryptoFinding("c", "x", "ML-KEM-768", "kem", 3))["cnsa2"] == "compliant"
+    assert compliance(CryptoFinding("c", "x", "ML-KEM-768", "kem", 3))["nist_ir_8547"].startswith("approved")
+    assert "Level 5" in compliance(CryptoFinding("c", "x", "ML-KEM-768", "kem", 3))["cnsa2"]
+    assert compliance(CryptoFinding("c", "x", "ML-KEM-1024", "kem", 5))["cnsa2"] == "compliant"
 
 
 def test_fingerprint_survives_line_shifts():

@@ -18,7 +18,8 @@ from src.cbom.polyglot_scanner import classify, scan_file, scan_python_pq
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "vendor", "third_party", ".venv", "venv", "env",
     "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", "dist", "build", "target", ".gradle",
-    ".idea", ".terraform", "site-packages", "bower_components", ".next", "coverage", "audit-pack",
+    ".idea", ".terraform", "site-packages", "bower_components", ".next", ".nuxt", ".output",
+    ".nitro", ".vinxi", ".svelte-kit", ".vercel", ".turbo", ".tanstack", ".claude", "coverage", "audit-pack",
 }
 MAX_FILE_BYTES = 2 * 1024 * 1024
 
@@ -51,7 +52,9 @@ def scan_file_full(path: Path, rel: str) -> tuple[str | None, list[CryptoFinding
     suffix = path.suffix.lower()
     if suffix == ".py":
         text = path.read_text(encoding="utf-8")
-        return "python", scan_python_source(text, rel) + scan_python_pq(text, rel), semantic.python_model(text, rel)
+        ast_hits = scan_python_source(text, rel) + scan_python_pq(text, rel)
+        sem_hits, model = semantic.scan_semantic(text, rel, "python")
+        return "python", merge_semantic(ast_hits, sem_hits), model
     lang, findings = scan_file(path, rel)
     sem_lang = semantic.EXT_LANG.get(suffix)
     if sem_lang is None or lang in (None, "config", "certificate", "toolchain") or not semantic.available(sem_lang):

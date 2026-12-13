@@ -23,6 +23,10 @@ def score_hndl_risk(f: CryptoFinding) -> dict:
         # Signatures can't be harvested now and decrypted later: they only become forgeable
         # once a quantum computer exists, so they rank below key establishment / encryption.
         score -= 20
+    elif f.primitive in ("block-cipher", "hash") and "AES-128" in f.algorithm.upper():
+        # Grover's algorithm halves symmetric key strength (~64-bit effective for AES-128):
+        # non-compliant with CNSA 2.0 (AES-256) but lower urgency than Shor-broken asymmetric KEX.
+        score -= 15
     if score >= 85:
         priority = "P0-CRITICAL"
     elif score >= 65:
@@ -50,8 +54,8 @@ def mosca(f: CryptoFinding, now: datetime | None = None) -> dict:
     z = max(crqc_year() - year, 0)
     if f.nist_quantum_level > 0:
         return {"status": "n/a (quantum-safe)", "x": x, "y": y, "z": z}
-    if f.primitive == "signature":
-        # Signatures are not harvestable; they must be migrated before the CRQC arrives (y > z).
+    if f.primitive in ("signature", "hash"):
+        # Signatures and hashes are not harvest-and-decrypt; they must migrate before a CRQC arrives (y > z).
         at_risk = y > z
         status = "MIGRATION LATE" if at_risk else f"migrate by {year + z - y}"
     else:
@@ -62,11 +66,37 @@ def mosca(f: CryptoFinding, now: datetime | None = None) -> dict:
 
 def compliance(f: CryptoFinding) -> dict:
     """NIST IR 8547 transition status and CNSA 2.0 exclusive-use deadline for one finding."""
+    alg_u = f.algorithm.upper()
     if f.nist_quantum_level > 0:
-        return {"nist_ir_8547": "approved (FIPS 203/204/205)", "cnsa2": "compliant"}
+        # CNSA 2.0 requires NIST Category 5 (ML-KEM-1024, ML-DSA-87, SLH-DSA-256, LMS/XMSS, AES-256, SHA-384/512).
+        cnsa_ok = f.nist_quantum_level >= 5 or any(k in alg_u for k in ("LMS", "HSS", "XMSS", "AES-256", "SYMMETRIC_DEFAULT"))
+        return {
+            "nist_ir_8547": "approved (FIPS 203/204/205)",
+            "cnsa2": "compliant" if cnsa_ok else "non-compliant (CNSA 2.0 requires NIST Level 5: ML-KEM-1024 / ML-DSA-87 / AES-256)",
+        }
+    if alg_u.startswith("DRAFT-") or any(d in alg_u for d in ("KYBER", "DILITHIUM", "SPHINCS")):
+        return {
+            "nist_ir_8547": "non-compliant (pre-standard PQC draft; migrate to FIPS 203/204/205)",
+            "cnsa2": "non-compliant (migrate to ML-KEM-1024 / ML-DSA-87)",
+        }
+    if f.primitive in ("block-cipher", "stream-cipher", "hash"):
+        if "AES-128" in alg_u or "AES128" in alg_u:
+            return {
+                "nist_ir_8547": "permitted (Category 1 / ~64-bit Grover security; prefer AES-256)",
+                "cnsa2": "non-compliant (CNSA 2.0 requires AES-256)",
+            }
+        return {
+            "nist_ir_8547": "disallowed (classically weak / Grover-vulnerable; migrate to AES-256 / SHA-384+)",
+            "cnsa2": "non-compliant (CNSA 2.0 requires AES-256 and SHA-384/SHA-512)",
+        }
     sizes = [int(n) for n in re.findall(r"(?<!\d)(\d{3,5})(?!\d)", f.algorithm)]
-    rsa_112 = "RSA" in f.algorithm.upper() and any(n <= 2048 for n in sizes)
-    nist = "deprecated after 2030, disallowed after 2035" if rsa_112 else "disallowed after 2035"
+    is_112 = (
+        ("RSA" in alg_u and any(n <= 2048 for n in sizes))
+        or ("DH" in alg_u and any(n <= 2048 for n in sizes))
+        or (alg_u.startswith("DSA") or "DSA-2048" in alg_u or "DSA-1024" in alg_u)
+        or any(c in alg_u for c in ("P224", "P-224", "SECP224"))
+    )
+    nist = "deprecated after 2030, disallowed after 2035" if is_112 else "disallowed after 2035"
     if f.primitive == "signature":
         cnsa = "2030 if used for software/firmware signing; otherwise 2033"
     elif f.source.startswith(("endpoint", "config", "aws_kms", "k8s")):
