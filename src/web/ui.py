@@ -176,7 +176,7 @@ DASHBOARD_HTML = """<!doctype html>
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     height: 36px; padding: 0 14px; border-radius: var(--radius);
     font-family: var(--sans); font-size: 13px; font-weight: 500;
-    cursor: pointer; white-space: nowrap; transition: background 0.15s;
+    cursor: pointer; white-space: nowrap; text-decoration: none; transition: background 0.15s;
   }
   .btn-primary { border: 1px solid var(--primary); background: var(--primary); color: var(--primary-foreground); }
   .btn-primary:hover { background: var(--primary-hover); }
@@ -459,6 +459,44 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="card">
       <div class="card-header">
         <div>
+          <h2 class="card-title">Human + AI Agent Activity &amp; MCP Integration</h2>
+          <p class="card-desc">Shared live audit trail across Web UI, REST API, and MCP coding/ops agents. Agents can request waivers, run canaries, and rotate keys; humans approve waivers &amp; sign attestations.</p>
+        </div>
+        <div class="row-actions">
+          <a class="btn btn-outline btn-sm" href="/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1</a>
+          <a class="btn btn-outline btn-sm" href="/llms.txt" target="_blank" rel="noopener">llms.txt</a>
+          <a class="btn btn-outline btn-sm" href="/.well-known/mcp.json" target="_blank" rel="noopener">MCP Manifest</a>
+          <button class="btn btn-outline btn-sm" onclick="loadActivity(activityActorFilter)">Refresh</button>
+        </div>
+      </div>
+      <div class="card-content">
+        <details style="margin-bottom:14px">
+          <summary style="cursor:pointer;font-size:12.5px;color:var(--muted-foreground);font-weight:500">Connect an AI Agent (Claude Desktop / Cursor / Antigravity MCP config)</summary>
+          <div style="margin-top:8px">
+            <pre id="mcp-snippet"></pre>
+            <div style="margin-top:8px"><button id="copy-mcp-btn" class="btn btn-outline btn-sm" onclick="copyMcpConfig()">Copy MCP JSON</button></div>
+          </div>
+        </details>
+        <div class="table-toolbar">
+          <div class="filter-pills">
+            <button id="act-filter-all" class="btn btn-primary btn-sm" onclick="loadActivity('')">All Activity</button>
+            <button id="act-filter-agent" class="btn btn-outline btn-sm" onclick="loadActivity('agent')">AI Agents</button>
+            <button id="act-filter-human" class="btn btn-outline btn-sm" onclick="loadActivity('human')">Humans</button>
+          </div>
+          <span id="activity-summary" class="cell-muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Actor</th><th>Action</th><th>Target</th><th>Status</th><th>Summary</th><th>Timestamp</th></tr></thead>
+            <tbody id="activity-tbody"><tr><td colspan="6" style="text-align:center;color:var(--muted-foreground);padding:20px">No activity recorded yet.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
           <h2 class="card-title">ML-DSA Signed Compliance Attestations</h2>
           <p class="card-desc">Tamper-evident quarterly posture attestations signed with FIPS 204 ML-DSA.</p>
         </div>
@@ -593,7 +631,7 @@ DASHBOARD_HTML = """<!doctype html>
 
 <script>
 let lastCbom = null, lastSarif = null, lastLedger = null, activePrioFilter = 'ALL', searchQuery = '', vendorsOnlyRef = false;
-let flowsOnlyShadow = false, demoEnvelopes = [];
+let flowsOnlyShadow = false, demoEnvelopes = [], activityActorFilter = '';
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
@@ -615,7 +653,7 @@ function showTab(name, btn) {
   else document.querySelector(`.tab-trigger[onclick*="'${name}'"]`)?.classList.add('active');
   if (name === 'compliance') loadCompliance();
   if (name === 'vendors') loadVendors(vendorsOnlyRef);
-  if (name === 'governance') { loadWaivers(); loadAttestations(); }
+  if (name === 'governance') { loadWaivers(); loadAttestations(); loadActivity(activityActorFilter); renderMcpSnippet(); }
   if (name === 'runtime') { loadCanaryHistory(); loadRuntimeFlows(flowsOnlyShadow); loadAgility(); }
 }
 
@@ -660,6 +698,13 @@ async function loadCompliance() {
   try {
     const d = await (await fetch('/api/v1/compliance')).json();
     const ov = d.overview;
+    const pendBanner = document.getElementById('att-banner');
+    if (ov.pending_waivers > 0 && !pendBanner.innerHTML.includes('Issued ML-DSA')) {
+      pendBanner.innerHTML = `<div class="alert" style="margin-top:0;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <span><strong>${esc(ov.pending_waivers)} pending waiver request(s)</strong> awaiting human security review (including any submitted by AI agents via MCP).</span>
+        <button class="btn btn-outline btn-sm" onclick="showTab('governance')">Review in Governance</button>
+      </div>`;
+    }
     document.getElementById('compliance-kpis').innerHTML = `
       <div class="kpi"><div class="kpi-label">Overall Compliance</div><div class="kpi-val">${esc(d.overall_compliance_pct)}%</div><div class="kpi-sub">Across 4 regulatory frameworks</div></div>
       <div class="kpi"><div class="kpi-label">Monitored Assets</div><div class="kpi-val">${esc(ov.repos_monitored)} repos · ${esc(ov.endpoints_monitored)} eps</div><div class="kpi-sub">${esc(ov.endpoints_pq_ready)}/${esc(ov.endpoints_monitored)} endpoints PQC-ready</div></div>
@@ -993,6 +1038,63 @@ async function setWaiver(id, status) {
     body: JSON.stringify({ status, reviewer: 'security-review' }),
   });
   loadWaivers();
+  loadActivity(activityActorFilter);
+}
+
+function renderMcpSnippet() {
+  const el = document.getElementById('mcp-snippet');
+  if (!el) return;
+  const origin = window.location.origin;
+  el.textContent = JSON.stringify({
+    mcpServers: {
+      "pqc-security-suite": {
+        command: "python",
+        args: ["-m", "src.mcp.pqc_mcp_server"],
+        env: { PQC_CONTROL_PLANE_URL: origin, PQC_WEB_API_KEY: "" },
+      },
+    },
+  }, null, 2);
+}
+
+async function copyMcpConfig() {
+  const el = document.getElementById('mcp-snippet'), btn = document.getElementById('copy-mcp-btn');
+  if (!el) return;
+  try {
+    await navigator.clipboard.writeText(el.textContent);
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = 'Copy MCP JSON'; }, 1500);
+  } catch {}
+}
+
+function actorBadge(type, ch, name) {
+  const cls = type === 'agent' ? 'badge-info' : type === 'sensor' ? 'badge-warn' : '';
+  return `<span class="badge badge-mono ${cls}">${esc(type)} · ${esc(ch)}</span><div class="cell-muted">${esc(name)}</div>`;
+}
+function eventStatusBadge(st) {
+  const cls = st === 'ok' ? 'badge-ok' : st === 'pending_approval' ? 'badge-warn' : 'badge-err';
+  return `<span class="badge badge-mono ${cls}">${esc(st)}</span>`;
+}
+
+async function loadActivity(actorType) {
+  activityActorFilter = actorType || '';
+  document.getElementById('act-filter-all').className = `btn ${!activityActorFilter ? 'btn-primary' : 'btn-outline'} btn-sm`;
+  document.getElementById('act-filter-agent').className = `btn ${activityActorFilter === 'agent' ? 'btn-primary' : 'btn-outline'} btn-sm`;
+  document.getElementById('act-filter-human').className = `btn ${activityActorFilter === 'human' ? 'btn-primary' : 'btn-outline'} btn-sm`;
+  try {
+    const qs = activityActorFilter ? `?actor_type=${encodeURIComponent(activityActorFilter)}` : '';
+    const d = await (await fetch('/api/v1/activity' + qs)).json();
+    const s = d.summary || {total:0, agent:0, human:0, open_pending_waivers:0};
+    document.getElementById('activity-summary').textContent = `${s.total} events · ${s.agent} agent · ${s.human} human · ${s.open_pending_waivers ?? s.pending_approval ?? 0} awaiting review`;
+    const evts = d.events || [];
+    document.getElementById('activity-tbody').innerHTML = evts.length ? evts.map(e => `<tr>
+      <td class="nowrap">${actorBadge(e.actor_type, e.channel, e.actor_name)}</td>
+      <td class="nowrap"><code>${esc(e.action)}</code></td>
+      <td class="nowrap"><code>${esc(e.target || '—')}</code></td>
+      <td class="nowrap">${eventStatusBadge(e.status)}</td>
+      <td>${esc(e.summary)}</td>
+      <td class="nowrap cell-muted">${esc(e.created_at.slice(0,19).replace('T',' '))}Z</td>
+    </tr>`).join('') : '<tr><td colspan="6" style="text-align:center;color:var(--muted-foreground);padding:20px">No activity recorded yet.</td></tr>';
+  } catch {}
 }
 
 async function loadAttestations() {

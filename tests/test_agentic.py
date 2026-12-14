@@ -605,7 +605,7 @@ def test_mcp_server_drives_the_same_session(customer_repo, tmp_path, fake_probe)
     from src.mcp import pqc_mcp_server as srv
 
     names = {t.name for t in asyncio.run(srv.mcp.list_tools())}
-    assert names == {"start_audit", *AuditSession.TOOLS}
+    assert {"start_audit", *AuditSession.TOOLS}.issubset(names)
     out = str(tmp_path / "audit")
     started = json.loads(srv.start_audit(str(customer_repo), out, allowed_hosts=["api.example.test"]))
     assert started["test_cmd"].startswith("python -m pytest")

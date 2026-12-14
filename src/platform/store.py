@@ -184,6 +184,19 @@ CREATE TABLE IF NOT EXISTS canary_runs (
     projected_mldsa_bytes INTEGER NOT NULL DEFAULT 0,
     result_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS agent_events (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    actor_type TEXT NOT NULL DEFAULT 'human',
+    actor_name TEXT NOT NULL DEFAULT 'user',
+    channel TEXT NOT NULL DEFAULT 'ui',
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    summary TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
 """
 
 
@@ -757,3 +770,59 @@ class PlatformStore:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------ Stage 4: unified human + agent activity log
+    def record_activity(
+        self,
+        *,
+        action: str,
+        actor_type: str = "human",
+        actor_name: str = "user",
+        channel: str = "ui",
+        target: str = "",
+        status: str = "ok",
+        summary: str = "",
+        details: dict | None = None,
+    ) -> dict:
+        eid = f"evt-{uuid.uuid4().hex[:10]}"
+        now = _now()
+        at = actor_type if actor_type in ("human", "agent", "sensor", "system") else "human"
+        ch = channel if channel in ("ui", "api", "mcp", "cli", "sensor") else "api"
+        st = status if status in ("ok", "pending_approval", "blocked", "error") else "ok"
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO agent_events (id, created_at, actor_type, actor_name, channel, action,
+                   target, status, summary, details_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    eid, now, at, actor_name[:120], ch, action[:80], target[:255], st,
+                    summary[:400], json.dumps(details or {}, default=str),
+                ),
+            )
+        return {
+            "id": eid, "created_at": now, "actor_type": at, "actor_name": actor_name[:120],
+            "channel": ch, "action": action[:80], "target": target[:255], "status": st,
+            "summary": summary[:400], "details": details or {},
+        }
+
+    def list_activity(self, limit: int = 50, actor_type: str | None = None) -> list[dict]:
+        with self._conn() as conn:
+            if actor_type and actor_type in ("human", "agent", "sensor", "system"):
+                rows = conn.execute(
+                    "SELECT * FROM agent_events WHERE actor_type = ? ORDER BY created_at DESC LIMIT ?",
+                    (actor_type, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM agent_events ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["details"] = json.loads(d.pop("details_json") or "{}")
+            except Exception:  # noqa: BLE001
+                d["details"] = {}
+            out.append(d)
+        return out

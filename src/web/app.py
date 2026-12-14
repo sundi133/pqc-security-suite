@@ -53,6 +53,12 @@ from src.runtime.shadow_sensor import (
     correlate_shadow_status,
     parse_tls_handshake,
 )
+from src.web.agent_discovery import (
+    API_VERSION,
+    build_llms_txt,
+    build_mcp_manifest,
+    build_openapi_spec,
+)
 from src.web.ui import DASHBOARD_HTML
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -72,6 +78,23 @@ def _agility(request: Request) -> ManagedAgilityService:
         svc = ManagedAgilityService(_store(request))
         request.app.state.agility = svc
     return svc
+
+
+def _actor_meta(request: Request) -> tuple[str, str, str]:
+    """Return (actor_type, actor_name, channel) from request headers with safe defaults."""
+    raw_type = request.headers.get("x-actor-type", "").strip().lower()
+    raw_name = request.headers.get("x-actor-name", "").strip()
+    if raw_type in ("agent", "sensor", "system"):
+        ch = "sensor" if raw_type == "sensor" else ("mcp" if "mcp" in raw_name.lower() else "api")
+        return raw_type, raw_name or f"{raw_type}-client", ch
+    # Distinguish browser UI clicks from direct REST API calls
+    referer = request.headers.get("referer", "")
+    ch = "ui" if referer else "api"
+    return "human", raw_name or ("web-user" if ch == "ui" else "api-user"), ch
+
+
+def _base_url(request: Request) -> str:
+    return str(request.base_url).rstrip("/")
 
 
 def _is_private_ip(addr: str) -> bool:
@@ -232,11 +255,51 @@ async def health(request: Request) -> JSONResponse:
     return JSONResponse({
         "status": "ok",
         "service": "pqc-security-suite",
-        "version": "2.5.0",
+        "version": API_VERSION,
         "liboqs_version": liboqs_ver,
         "openssl_mlkem": openssl_mlkem,
         "scan_root_configured": bool(os.environ.get("PQC_WEB_SCAN_ROOT", "").strip()),
         "auth_enabled": bool(os.environ.get("PQC_WEB_API_KEY", "").strip()),
+        "agent_discovery": {
+            "openapi": "/openapi.json",
+            "llms_txt": "/llms.txt",
+            "mcp_manifest": "/.well-known/mcp.json",
+        },
+    })
+
+
+async def openapi_json(request: Request) -> JSONResponse:
+    return JSONResponse(build_openapi_spec(_base_url(request)))
+
+
+async def llms_txt(request: Request) -> PlainTextResponse:
+    return PlainTextResponse(build_llms_txt(_base_url(request)), media_type="text/plain; charset=utf-8")
+
+
+async def mcp_manifest(request: Request) -> JSONResponse:
+    return JSONResponse(build_mcp_manifest(_base_url(request)))
+
+
+async def api_activity_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    actor_type = request.query_params.get("actor_type") or None
+    try:
+        limit = max(1, min(200, int(request.query_params.get("limit") or 50)))
+    except ValueError:
+        limit = 50
+    store = _store(request)
+    events = store.list_activity(limit=limit, actor_type=actor_type)
+    open_pending = sum(1 for w in store.list_waivers() if w["effective_status"] == "pending")
+    return JSONResponse({
+        "events": events,
+        "summary": {
+            "total": len(events),
+            "agent": sum(1 for e in events if e["actor_type"] == "agent"),
+            "human": sum(1 for e in events if e["actor_type"] == "human"),
+            "pending_approval": sum(1 for e in events if e["status"] == "pending_approval"),
+            "open_pending_waivers": open_pending,
+        },
     })
 
 
@@ -261,6 +324,12 @@ async def api_probe(request: Request) -> JSONResponse:
         save_monitored=bool(body.get("save")),
         owner=str(body.get("owner") or ""),
         environment=str(body.get("environment") or "production"),
+    )
+    atype, aname, ach = _actor_meta(request)
+    store.record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="probe_endpoint", target=raw_target, status="ok",
+        summary=f"Probed {raw_target}: grade {grade['letter']} ({res.get('verdict')})",
     )
     cbom_findings = [f.to_dict() for f in endpoint_findings(res)]
     return JSONResponse({"probe": res, "grade": grade, "findings": cbom_findings})
@@ -293,6 +362,12 @@ async def api_scan(request: Request) -> JSONResponse:
     summary = summarize_cbom(cbom, store.active_waiver_fingerprints())
     repo_label = subpath or target.name or "mounted-repo"
     scan_rec = store.record_scan(repo_label, cbom, ledger, summary, not schema_errors)
+    atype, aname, ach = _actor_meta(request)
+    store.record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="scan_repository", target=repo_label, status="ok",
+        summary=f"Scanned {repo_label}: {summary['compliant_pct']}% compliant ({summary['vulnerable']} vulnerable)",
+    )
     return JSONResponse({
         "scan_id": scan_rec["id"],
         "repo_name": repo_label,
@@ -404,38 +479,66 @@ async def api_waivers_list(request: Request) -> JSONResponse:
 async def api_waivers_create(request: Request) -> JSONResponse:
     if auth_err := _check_auth(request):
         return auth_err
+    atype, aname, ach = _actor_meta(request)
     try:
         body = await request.json()
+        req_status = str(body.get("status") or "pending")
+        # Human-in-the-loop guardrail: AI agents can never self-approve waivers
+        effective_status = "pending" if atype == "agent" else req_status
         rec = _store(request).create_waiver(
             fingerprint=str(body.get("fingerprint") or ""),
             reason=str(body.get("reason") or ""),
             algorithm=str(body.get("algorithm") or ""),
             location=str(body.get("location") or ""),
             compensating_control=str(body.get("compensating_control") or ""),
-            owner=str(body.get("owner") or ""),
+            owner=str(body.get("owner") or aname),
             reviewer=str(body.get("reviewer") or ""),
             expires_at=str(body.get("expires_at") or ""),
-            status=str(body.get("status") or "pending"),
+            status=effective_status,
         )
     except (ValueError, TypeError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="request_waiver", target=rec["location"] or rec["fingerprint"],
+        status="pending_approval" if rec["status"] == "pending" else "ok",
+        summary=f"Waiver {rec['id']} ({rec['status']}): {rec['reason'][:140]}",
+        details={"waiver_id": rec["id"], "fingerprint": rec["fingerprint"]},
+    )
     return JSONResponse({"waiver": rec}, status_code=201)
 
 
 async def api_waivers_update(request: Request) -> JSONResponse:
     if auth_err := _check_auth(request):
         return auth_err
+    atype, aname, ach = _actor_meta(request)
     try:
         body = await request.json()
+        new_status = str(body.get("status") or "")
+        if atype == "agent" and new_status == "approved":
+            _store(request).record_activity(
+                actor_type=atype, actor_name=aname, channel=ach,
+                action="approve_waiver", target=request.path_params["waiver_id"], status="blocked",
+                summary="Blocked agent self-approval of waiver (human reviewer required).",
+            )
+            return JSONResponse(
+                {"error": "Human-in-the-loop policy: agents cannot self-approve waivers; a human reviewer must approve in the Control Plane."},
+                status_code=403,
+            )
         rec = _store(request).update_waiver_status(
             request.path_params["waiver_id"],
-            str(body.get("status") or ""),
-            reviewer=str(body.get("reviewer") or ""),
+            new_status,
+            reviewer=str(body.get("reviewer") or aname),
         )
     except (ValueError, TypeError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     if rec is None:
         return JSONResponse({"error": "Waiver not found."}, status_code=404)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action=f"waiver_{rec['status']}", target=rec["id"], status="ok",
+        summary=f"Set waiver {rec['id']} -> {rec['status']} (reviewer: {rec['reviewer'] or aname})",
+    )
     return JSONResponse({"waiver": rec})
 
 
@@ -480,6 +583,12 @@ async def api_vendor_probe(request: Request) -> JSONResponse:
         return JSONResponse({"error": err}, status_code=code)
     grade = grade_endpoint(res)
     updated = store.update_vendor_probe(vid, res, grade)
+    atype, aname, ach = _actor_meta(request)
+    store.record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="probe_vendor", target=vendor["primary_host"], status="ok",
+        summary=f"Probed vendor {vendor['name']}: grade {grade['letter']} ({res.get('verdict')})",
+    )
     return JSONResponse({"vendor": updated, "probe": res, "grade": grade})
 
 
@@ -499,6 +608,12 @@ async def api_attestations_create(request: Request) -> JSONResponse:
     org_name = str((body or {}).get("org_name") or "Organization").strip()[:120]
     period = str((body or {}).get("period") or "").strip()[:32]
     att = create_signed_attestation(_store(request), org_name=org_name, period=period)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="sign_attestation", target=att["id"], status="ok",
+        summary=f"Signed {att['signature_alg']} attestation for {org_name} ({att['period']}, {att['overall_score']}%)",
+    )
     return JSONResponse({"attestation": att}, status_code=201)
 
 
@@ -566,6 +681,12 @@ async def api_agility_policy_rotate(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=code)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": str(exc)}, status_code=400)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="agility_rotate_policy", target=pol["name"], status="ok",
+        summary=f"Rotated {pol['name']} -> {pol['active_key_id']} ({pol['kem_alg']})",
+    )
     return JSONResponse({"policy": pol})
 
 
@@ -626,6 +747,13 @@ async def api_agility_reencrypt_batch(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=code)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": str(exc)}, status_code=400)
+    atype, aname, ach = _actor_meta(request)
+    job = res["job"]
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="agility_reencrypt_batch", target=policy, status="ok",
+        summary=f"Re-encryption {job['id']}: {job['upgraded']} upgraded, {job['already_current']} current",
+    )
     return JSONResponse(res)
 
 
@@ -760,13 +888,23 @@ async def api_canary_run(request: Request) -> JSONResponse:
 
     result = run_pqc_canary(t.host, t.port)
     run_meta = _store(request).record_canary_run(result)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="run_canary_rollout", target=result["target"], status="ok",
+        summary=f"Canary {result['verdict']}: {result['summary'][:160]}",
+    )
     return JSONResponse({"run": run_meta, "canary": result})
 
 
 def create_app(db_path: str | Path | None = None) -> Starlette:
     application = Starlette(routes=[
         Route("/", index, methods=["GET"]),
+        Route("/openapi.json", openapi_json, methods=["GET"]),
+        Route("/llms.txt", llms_txt, methods=["GET"]),
+        Route("/.well-known/mcp.json", mcp_manifest, methods=["GET"]),
         Route("/api/v1/health", health, methods=["GET"]),
+        Route("/api/v1/activity", api_activity_list, methods=["GET"]),
         Route("/api/v1/probe", api_probe, methods=["POST"]),
         Route("/api/v1/scan", api_scan, methods=["POST"]),
         Route("/api/v1/cbom/analyze", api_cbom_analyze, methods=["POST"]),
