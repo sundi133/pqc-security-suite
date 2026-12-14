@@ -21,6 +21,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from src.platform.vendors import SEED_VENDORS, match_vendor_for_host
+from src.runtime.keyring_vault import inspect_keyring_blob, open_keyring, seal_keyring
 
 
 def _now() -> str:
@@ -197,6 +198,29 @@ CREATE TABLE IF NOT EXISTS agent_events (
     summary TEXT NOT NULL DEFAULT '',
     details_json TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS alert_webhooks (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    format TEXT NOT NULL DEFAULT 'generic',
+    secret TEXT NOT NULL DEFAULT '',
+    events_json TEXT NOT NULL DEFAULT '["*"]',
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'high',
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    delivered_count INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -208,8 +232,10 @@ class PlatformStore:
 
     @contextmanager
     def _conn(self):
-        conn = sqlite3.connect(str(self.path))
+        conn = sqlite3.connect(str(self.path), timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             yield conn
             conn.commit()
@@ -575,12 +601,17 @@ class PlatformStore:
     @staticmethod
     def _decode_policy(row, include_keyring: bool = False) -> dict:
         d = dict(row)
-        ring = json.loads(d.pop("keyring_json") or "{}")
+        raw_blob = d.pop("keyring_json") or "{}"
+        encrypted, key_ids, backend = inspect_keyring_blob(raw_blob)
         d["hybrid_mode"] = bool(d["hybrid_mode"])
-        d["key_count"] = len(ring)
-        d["key_ids"] = list(ring.keys())
+        d["key_count"] = len(key_ids)
+        d["key_ids"] = key_ids
+        d["keyring_encrypted"] = encrypted
+        d["keyring_backend"] = backend
         if include_keyring:
-            d["keyring"] = ring
+            d["keyring"] = open_keyring(d["name"], raw_blob)
+            d["key_count"] = len(d["keyring"])
+            d["key_ids"] = list(d["keyring"].keys())
         return d
 
     def save_agility_policy(
@@ -597,6 +628,7 @@ class PlatformStore:
         version: int,
     ) -> dict:
         now = _now()
+        sealed = seal_keyring(name, keyring)
         with self._conn() as conn:
             conn.execute(
                 """INSERT INTO agility_policies (name, kem_alg, hybrid_mode, sig_alg, active_key_id,
@@ -614,7 +646,7 @@ class PlatformStore:
                      updated_at=excluded.updated_at""",
                 (
                     name, kem_alg, 1 if hybrid_mode else 0, sig_alg, active_key_id,
-                    int(version), int(rotation_days), description, json.dumps(keyring), now, now,
+                    int(version), int(rotation_days), description, sealed, now, now,
                 ),
             )
         return self.get_agility_policy(name, include_keyring=False)
@@ -826,3 +858,101 @@ class PlatformStore:
                 d["details"] = {}
             out.append(d)
         return out
+
+    # ------------------------------------------------------------------ Stage 5: drift alerts & webhooks
+    def create_webhook(
+        self,
+        *,
+        name: str,
+        url: str,
+        fmt: str = "generic",
+        secret: str = "",
+        events: list[str] | None = None,
+    ) -> dict:
+        if not name.strip() or not url.strip():
+            raise ValueError("Both 'name' and 'url' are required.")
+        if fmt not in ("generic", "slack"):
+            raise ValueError(f"Unsupported webhook format: {fmt!r}")
+        wid = f"whk-{uuid.uuid4().hex[:8]}"
+        now = _now()
+        ev = events if events else ["*"]
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO alert_webhooks (id, created_at, name, url, format, secret, events_json, enabled)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+                (wid, now, name.strip()[:120], url.strip()[:500], fmt, secret.strip()[:256], json.dumps(ev)),
+            )
+        return {
+            "id": wid, "created_at": now, "name": name.strip()[:120], "url": url.strip()[:500],
+            "format": fmt, "has_secret": bool(secret.strip()), "events": ev, "enabled": True,
+        }
+
+    def list_webhooks(self, *, only_enabled: bool = False, include_secret: bool = False) -> list[dict]:
+        with self._conn() as conn:
+            q = (
+                "SELECT * FROM alert_webhooks WHERE enabled = 1 ORDER BY created_at DESC"
+                if only_enabled
+                else "SELECT * FROM alert_webhooks ORDER BY created_at DESC"
+            )
+            rows = conn.execute(q).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            sec = d.pop("secret") or ""
+            d["has_secret"] = bool(sec)
+            if include_secret:
+                d["secret"] = sec
+            d["events"] = json.loads(d.pop("events_json") or '["*"]')
+            d["enabled"] = bool(d["enabled"])
+            out.append(d)
+        return out
+
+    def delete_webhook(self, webhook_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM alert_webhooks WHERE id = ?", (webhook_id,))
+            return cur.rowcount > 0
+
+    def record_alert(
+        self,
+        *,
+        severity: str,
+        category: str,
+        title: str,
+        detail: str = "",
+        target: str = "",
+        delivered_count: int = 0,
+    ) -> dict:
+        aid = f"alrt-{uuid.uuid4().hex[:8]}"
+        now = _now()
+        sev = severity if severity in ("critical", "high", "medium", "low") else "high"
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO alerts (id, created_at, severity, category, title, detail, target,
+                   acknowledged, delivered_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                (aid, now, sev, category[:64], title[:200], detail[:500], target[:255], int(delivered_count)),
+            )
+        return {
+            "id": aid, "created_at": now, "severity": sev, "category": category[:64],
+            "title": title[:200], "detail": detail[:500], "target": target[:255],
+            "acknowledged": False, "delivered_count": int(delivered_count),
+        }
+
+    def list_alerts(self, limit: int = 50, only_open: bool = False) -> list[dict]:
+        with self._conn() as conn:
+            if only_open:
+                rows = conn.execute(
+                    "SELECT * FROM alerts WHERE acknowledged = 0 ORDER BY created_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM alerts ORDER BY created_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) | {"acknowledged": bool(r["acknowledged"])} for r in rows]
+
+    def acknowledge_alert(self, alert_id: str) -> dict | None:
+        with self._conn() as conn:
+            cur = conn.execute("UPDATE alerts SET acknowledged = 1 WHERE id = ?", (alert_id,))
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+        return (dict(row) | {"acknowledged": bool(row["acknowledged"])}) if row else None

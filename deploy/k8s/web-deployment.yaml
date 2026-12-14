@@ -1,5 +1,17 @@
 # Production VPC deployment for the PQC Control Plane & Endpoint Checker.
-# Runs non-root with dropped capabilities and a read-only root filesystem.
+# Hardened: non-root, dropped capabilities, read-only rootfs, persistent WAL SQLite PVC,
+# AES-256-GCM keyring vault master key, RBAC/OIDC auth, and hourly background drift checks.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pqc-control-plane-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,7 +19,10 @@ metadata:
   labels:
     app: pqc-control-plane
 spec:
-  replicas: 2
+  # Single writer replica with Recreate strategy guarantees zero SQLite WAL split-brain.
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: pqc-control-plane
@@ -21,6 +36,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -31,11 +47,45 @@ spec:
             - name: http
               containerPort: 8080
           env:
+            - name: PQC_DB_PATH
+              value: "/data/pqc-platform.db"
+            - name: PQC_DRIFT_INTERVAL_SECONDS
+              value: "3600"
+            - name: PQC_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: pqc-suite-secrets
+                  key: master-key
+                  optional: true
+            - name: PQC_RBAC_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: pqc-suite-secrets
+                  key: rbac-keys
+                  optional: true
             - name: PQC_WEB_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: pqc-suite-secrets
                   key: web-api-key
+                  optional: true
+            - name: PQC_OIDC_JWKS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: pqc-suite-secrets
+                  key: oidc-jwks-url
+                  optional: true
+            - name: PQC_OIDC_ISSUER
+              valueFrom:
+                secretKeyRef:
+                  name: pqc-suite-secrets
+                  key: oidc-issuer
+                  optional: true
+            - name: PQC_OIDC_AUDIENCE
+              valueFrom:
+                secretKeyRef:
+                  name: pqc-suite-secrets
+                  key: oidc-audience
                   optional: true
             - name: PQC_WEB_ALLOW_PRIVATE
               value: "false" # Set "true" only inside an isolated VPC when probing internal origins
@@ -47,6 +97,8 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: data
+              mountPath: /data
             - name: tmp
               mountPath: /tmp
           readinessProbe:
@@ -69,6 +121,9 @@ spec:
               cpu: "1000m"
               memory: "1Gi"
       volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: pqc-control-plane-data
         - name: tmp
           emptyDir:
             sizeLimit: "256Mi"

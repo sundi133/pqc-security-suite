@@ -215,7 +215,11 @@ curl -X POST "https://your-pqc-control-plane/api/v1/cbom/analyze?save=true&repo=
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `PQC_DB_PATH` | `/tmp/pqc-platform.db` | Persistent SQLite path (mount a PVC/volume in production) |
-| `PQC_WEB_API_KEY` | *(unset)* | Protects all `/api/v1/*` routes with `Bearer` or `X-API-Key` auth |
+| `PQC_WEB_API_KEY` | *(unset)* | Protects all `/api/v1/*` routes with admin `Bearer` or `X-API-Key` auth |
+| `PQC_RBAC_KEYS` | *(unset)* | Multi-role API keys (`token:role:name,...` or JSON list) with `viewer`/`operator`/`approver`/`admin` RBAC |
+| `PQC_OIDC_JWKS_URL` | *(unset)* | OIDC JWKS URL (Okta / Entra ID / Auth0 / Keycloak) for RS256/ES256 JWT auth (`PQC_OIDC_ISSUER`, `PQC_OIDC_AUDIENCE`, `PQC_OIDC_ROLE_CLAIM`) |
+| `PQC_MASTER_KEY` | *(unset)* | Enables AES-256-GCM (`pqc-vault-v1`) envelope encryption at rest for Managed Crypto-Agility keyrings |
+| `PQC_DRIFT_INTERVAL_SECONDS` | `0` (manual) | Runs proactive continuous drift checks in the background (e.g. `3600` = hourly) and delivers Slack/JSON webhooks |
 | `PQC_WEB_SCAN_ROOT` | *(unset)* | Authorized mounted repo directory for `POST /api/v1/scan` |
 | `PQC_WEB_ALLOW_PRIVATE` | `false` | Set `true` only inside an isolated VPC to allow probing RFC1918/internal IPs |
 | `PQC_WEB_ALLOWED_HOSTS` | *(unset)* | Optional comma-separated host allowlist (supports `*.domain` wildcards) |
