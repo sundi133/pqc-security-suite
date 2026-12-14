@@ -206,10 +206,19 @@ def render_trust_center_html(summary: dict, base_url: str) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{org} — Post-Quantum Cryptography Trust Center</title>
 <style>
-  :root {{ --bg:#ffffff; --fg:#09090b; --muted:#71717a; --surface:#f4f4f5; --border:#e4e4e7; --ok-bg:#f0fdf4; --ok-fg:#15803d; --ok-bd:#bbf7d0; --info-bg:#f0f9ff; --info-fg:#0369a1; --warn-bg:#fefce8; --warn-fg:#a16207; --err-bg:#fef2f2; --err-fg:#b91c1c; }}
+  :root {{ --bg:#ffffff; --fg:#09090b; --muted:#71717a; --surface:#f4f4f5; --border:#e4e4e7; --primary:#18181b; --primary-fg:#fafafa; --ok-bg:#f0fdf4; --ok-fg:#15803d; --ok-bd:#bbf7d0; --info-bg:#f0f9ff; --info-fg:#0369a1; --warn-bg:#fefce8; --warn-fg:#a16207; --err-bg:#fef2f2; --err-fg:#b91c1c; }}
+  [data-theme="dark"] {{ --bg:#09090b; --fg:#fafafa; --muted:#a1a1aa; --surface:#18181b; --border:#27272a; --primary:#fafafa; --primary-fg:#18181b; --ok-bg:rgba(22,163,74,0.14); --ok-fg:#4ade80; --ok-bd:rgba(34,197,94,0.28); --info-bg:rgba(2,132,199,0.16); --info-fg:#38bdf8; --warn-bg:rgba(202,138,4,0.16); --warn-fg:#facc15; --err-bg:rgba(220,38,38,0.16); --err-fg:#f87171; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); font-size:14px; line-height:1.5; }}
-  .wrap {{ max-width:960px; margin:0 auto; padding:32px 20px 64px; }}
+  .topbar {{ position:sticky; top:0; z-index:20; background:color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter:blur(10px); border-bottom:1px solid var(--border); }}
+  .topbar-inner {{ max-width:960px; margin:0 auto; padding:0 20px; height:56px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
+  .brand {{ display:flex; align-items:center; gap:9px; font-weight:600; font-size:14.5px; color:var(--fg); text-decoration:none; letter-spacing:-0.02em; }}
+  .brand-icon {{ width:26px; height:26px; border-radius:6px; background:var(--primary); color:var(--primary-fg); display:inline-flex; align-items:center; justify-content:center; }}
+  .topnav {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }}
+  .navlink {{ display:inline-flex; align-items:center; gap:5px; padding:5px 10px; border-radius:6px; font-size:12.5px; font-weight:500; color:var(--muted); text-decoration:none; border:1px solid transparent; }}
+  .navlink:hover {{ background:var(--surface); color:var(--fg); }}
+  .navlink.primary {{ border-color:var(--border); color:var(--fg); background:var(--bg); }}
+  .wrap {{ max-width:960px; margin:0 auto; padding:28px 20px 64px; }}
   .hero {{ display:flex; align-items:center; justify-content:space-between; gap:20px; flex-wrap:wrap; padding-bottom:22px; border-bottom:1px solid var(--border); margin-bottom:24px; }}
   .grade-pill {{ width:64px; height:64px; border-radius:12px; display:flex; align-items:center; justify-content:center; font-size:28px; font-weight:700; font-family:ui-monospace,monospace; border:1px solid var(--border); }}
   .grade-pill.ok {{ background:var(--ok-bg); color:var(--ok-fg); border-color:var(--ok-bd); }}
@@ -230,8 +239,8 @@ def render_trust_center_html(summary: dict, base_url: str) -> str:
   .bar-fill {{ height:100%; border-radius:999px; }}
   .muted {{ color:var(--muted); font-size:12.5px; }}
   .att-box {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
-  .btn {{ background:#18181b; color:#fafafa; border:none; border-radius:7px; padding:8px 14px; font-size:13px; font-weight:500; cursor:pointer; }}
-  .btn:hover {{ background:#27272a; }}
+  .btn {{ background:var(--primary); color:var(--primary-fg); border:none; border-radius:7px; padding:8px 14px; font-size:13px; font-weight:500; cursor:pointer; }}
+  .btn:hover {{ opacity:0.9; }}
   .badge {{ display:inline-block; padding:2px 8px; border-radius:6px; font-family:ui-monospace,monospace; font-size:11.5px; font-weight:600; }}
   .badge.ok {{ background:var(--ok-bg); color:var(--ok-fg); }}
   .badge.warn {{ background:var(--warn-bg); color:var(--warn-fg); }}
@@ -245,6 +254,23 @@ def render_trust_center_html(summary: dict, base_url: str) -> str:
 </style>
 </head>
 <body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/">
+      <span class="brand-icon" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      </span>
+      <span>PQC Security Suite</span>
+    </a>
+    <nav class="topnav" aria-label="Trust Center Navigation">
+      <a class="navlink primary" href="/">&larr; Control Plane</a>
+      <a class="navlink" href="/#probe">Live Endpoints</a>
+      <a class="navlink" href="/#canary">Canary &amp; PKI Lab</a>
+      <a class="navlink" href="/#agents">AI Agents &amp; MCP</a>
+      <button class="navlink primary" style="cursor:pointer" onclick="toggleTrustTheme()" title="Toggle theme">Theme</button>
+    </nav>
+  </div>
+</header>
 <div class="wrap">
   <div class="hero">
     <div style="display:flex;align-items:center;gap:14px">
@@ -292,6 +318,9 @@ def render_trust_center_html(summary: dict, base_url: str) -> str:
   </div>
 </div>
 <script>
+function setTrustTheme(t) {{ document.documentElement.setAttribute('data-theme', t); localStorage.setItem('pqc-theme', t); }}
+function toggleTrustTheme() {{ setTrustTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'); }}
+setTrustTheme(localStorage.getItem('pqc-theme') || 'light');
 async function verifyLive() {{
   const out = document.getElementById('ver-out');
   out.innerHTML = '<div class="muted" style="margin-top:10px">Verifying FIPS 204 ML-DSA signature…</div>';
