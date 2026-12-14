@@ -1,0 +1,24 @@
+# Example repository-level PQC business context & audited suppressions (.pqc.yaml)
+# Place at the root of a target repository (or pass --policy path/to/.pqc.yaml).
+
+# Override data shelf-life (Mosca's "x") per path glob so HNDL scoring matches real retention.
+data_ttl_overrides:
+  - path: "payments/**"
+    data_ttl_years: 15
+  - path: "auth/**"
+    data_ttl_years: 7
+  - path: "scripts/**"
+    data_ttl_years: 1
+
+# Audited suppressions: stay recorded in the CBOM and SARIF (with justification),
+# but do not fail the CI gate. Expired suppressions automatically re-open.
+suppressions:
+  - path: "tests/**"
+    reason: "Synthetic test fixtures only; no production keys or user data"
+    reviewer: "appsec@example.com"
+    expires: "2027-12-31"
+  # Or target a single finding by its line-independent pqc:fingerprint:
+  # - fingerprint: "0123456789abcdef0123"
+  #   reason: "DAST probe generating ephemeral keypairs to test target JWT servers"
+  #   reviewer: "security@example.com"
+  #   expires: "2027-06-30"

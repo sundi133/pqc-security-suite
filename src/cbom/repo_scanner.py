@@ -14,6 +14,7 @@ from pathlib import Path
 from src.cbom import dependencies, outbound, semantic
 from src.cbom.ast_scanner import CryptoFinding, scan_python_source
 from src.cbom.polyglot_scanner import classify, scan_file, scan_python_pq
+from src.cbom.suppressions import apply_repo_policy, load_repo_policy
 
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "vendor", "third_party", ".venv", "venv", "env",
@@ -70,7 +71,8 @@ def scan_file_any(path: Path, rel: str) -> tuple[str | None, list[CryptoFinding]
     return lang, findings
 
 
-def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tuple[list[CryptoFinding], dict]:
+def scan_repository(root: str | Path, extra_skip: set[Path] | None = None,
+                    policy_file: str | Path | None = None) -> tuple[list[CryptoFinding], dict]:
     root = Path(root).resolve()
     findings: list[CryptoFinding] = []
     by_lang: Counter = Counter()
@@ -124,6 +126,8 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
             errors.append({"file": rel, "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
 
     semantic.trace_reachability(models, findings)
+    repo_policy = load_repo_policy(root, policy_file)
+    policy_summary = apply_repo_policy(findings, repo_policy)
     libraries = dependencies.inventory(manifests)
     dependencies.cross_reference(libraries, models, findings)
     reach = Counter(("entry" if f.context.get("entry_points") else "wrapped" if f.context.get("callers") else "local")
@@ -164,6 +168,7 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None) -> tu
         },
         "crypto_libraries": libraries,
         "crypto_libraries_summary": dependencies.summarize(libraries),
+        "repo_policy": policy_summary,
         "scanners": {"code": {"status": "ok", "findings": len(findings)}},
         "known_limitations": [
             "Algorithms chosen at runtime (config files, environment, reflection) are only resolved when they are "

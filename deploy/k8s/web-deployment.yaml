@@ -1,0 +1,86 @@
+# Production VPC deployment for the PQC Control Plane & Endpoint Checker.
+# Runs non-root with dropped capabilities and a read-only root filesystem.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pqc-control-plane
+  labels:
+    app: pqc-control-plane
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: pqc-control-plane
+  template:
+    metadata:
+      labels:
+        app: pqc-control-plane
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pqc-web
+          image: ghcr.io/sundi133/pqc-security-suite:latest
+          args: ["python", "-m", "src.web", "--host", "0.0.0.0", "--port", "8080"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PQC_WEB_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: pqc-suite-secrets
+                  key: web-api-key
+                  optional: true
+            - name: PQC_WEB_ALLOW_PRIVATE
+              value: "false" # Set "true" only inside an isolated VPC when probing internal origins
+            - name: PQC_CRQC_YEAR
+              value: "2035"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: "256Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pqc-control-plane
+spec:
+  selector:
+    app: pqc-control-plane
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080

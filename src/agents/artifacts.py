@@ -186,23 +186,83 @@ def render_plan(cbom: dict, endpoints: list[dict], patches: list[dict], rejected
 
 
 # --------------------------------------------------------------------------- signing
-def load_or_create_signing_key(path: str | None, sig_alg: str) -> tuple[bytes, bytes, str]:
-    """Return (public_key, secret_key, persistence). A persistent key lets auditors pin the prover identity."""
+def _encrypt_key_blob(sk: bytes, sig_alg: str, passphrase: str) -> str:
+    import base64
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    kek = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    aad = f"pqc-key-v1|{sig_alg}".encode("utf-8")
+    ct = AESGCM(kek).encrypt(nonce, sk, aad)
+    return json.dumps({
+        "format": "pqc-key-v1",
+        "alg": sig_alg,
+        "kdf": "scrypt",
+        "n": 16384,
+        "r": 8,
+        "p": 1,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext": base64.b64encode(ct).decode("ascii"),
+    }, indent=2)
+
+
+def _decrypt_key_blob(raw: str, sig_alg: str, passphrase: str | None) -> tuple[bytes, str]:
+    import base64
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        data = json.loads(stripped)
+        if data.get("format") != "pqc-key-v1":
+            raise ValueError(f"Unsupported signing key format: {data.get('format')!r}")
+        if not passphrase:
+            raise ValueError("Signing key is encrypted; set PQC_SIGNING_KEY_PASSPHRASE to unlock it.")
+        salt = base64.b64decode(data["salt"])
+        nonce = base64.b64decode(data["nonce"])
+        ct = base64.b64decode(data["ciphertext"])
+        kek = hashlib.scrypt(
+            passphrase.encode("utf-8"),
+            salt=salt,
+            n=int(data.get("n", 16384)),
+            r=int(data.get("r", 8)),
+            p=int(data.get("p", 1)),
+            dklen=32,
+        )
+        aad = f"pqc-key-v1|{data.get('alg', sig_alg)}".encode("utf-8")
+        return AESGCM(kek).decrypt(nonce, ct, aad), "persistent-encrypted"
+    return bytes.fromhex(stripped), "persistent"
+
+
+def load_or_create_signing_key(path: str | None, sig_alg: str, passphrase: str | None = None) -> tuple[bytes, bytes, str]:
+    """Return (public_key, secret_key, persistence). A persistent key lets auditors pin the prover identity.
+
+    When `passphrase` (or `PQC_SIGNING_KEY_PASSPHRASE`) is set, the secret key is encrypted at rest
+    with scrypt + AES-256-GCM (`pqc-key-v1`) instead of stored as plaintext hex.
+    """
     from src.agility.engine import _oqs_sig_name
     oqs_alg = _oqs_sig_name(sig_alg)
+    pw = passphrase if passphrase is not None else os.environ.get("PQC_SIGNING_KEY_PASSPHRASE")
     if path:
         sk_path, pk_path = Path(path), Path(str(path) + ".pub")
         if sk_path.exists() and pk_path.exists():
-            return bytes.fromhex(pk_path.read_text().strip()), bytes.fromhex(sk_path.read_text().strip()), "persistent"
+            sk, mode = _decrypt_key_blob(sk_path.read_text(encoding="utf-8"), sig_alg, pw)
+            return bytes.fromhex(pk_path.read_text(encoding="utf-8").strip()), sk, mode
         with oqs.Signature(oqs_alg) as s:
             pk = s.generate_keypair()
             sk = s.export_secret_key()
         sk_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(sk_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(sk.hex())
-        pk_path.write_text(pk.hex())
-        return pk, sk, "persistent"
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if pw:
+                fh.write(_encrypt_key_blob(sk, sig_alg, pw))
+                mode = "persistent-encrypted"
+            else:
+                fh.write(sk.hex())
+                mode = "persistent"
+        pk_path.write_text(pk.hex(), encoding="utf-8")
+        return pk, sk, mode
     with oqs.Signature(oqs_alg) as s:
         pk = s.generate_keypair()
         return pk, s.export_secret_key(), "ephemeral"

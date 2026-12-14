@@ -64,16 +64,24 @@ def cbom_to_sarif(cbom: dict, statuses: dict[str, str] | None = None, version: s
                                      **({"region": {"startLine": line}} if line else {})}}
                if file else {"logicalLocations": [{"name": p.get("pqc:location", c["bom-ref"]),
                                                    "kind": p.get("pqc:source", "resource")}]})
-        results.append({
+        result_obj = {
             "ruleId": rule_id,
-            "level": "note" if status == "fixed" else LEVEL.get(prio, "warning"),
+            "level": "note" if (status == "fixed" or p.get("pqc:suppressed") == "true") else LEVEL.get(prio, "warning"),
             "message": {"text": msg},
             "locations": [loc],
             "partialFingerprints": {"pqcFingerprint/v1": p.get("pqc:fingerprint", c["bom-ref"])},
             "properties": {"bom-ref": c["bom-ref"], "algorithm": c["name"], "priority": prio,
                            "hndl-score": int(p.get("pqc:hndl-score", 0)), "status": status,
+                           "suppressed": p.get("pqc:suppressed") == "true",
                            "evidence": p.get("pqc:evidence", "")},
-        })
+        }
+        if p.get("pqc:suppressed") == "true":
+            result_obj["suppressions"] = [{
+                "kind": "inSource",
+                "status": "accepted",
+                "justification": p.get("pqc:suppression-reason", "suppressed via .pqc.yaml"),
+            }]
+        results.append(result_obj)
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -101,9 +109,10 @@ def compare_to_baseline(current: dict, baseline: dict) -> dict:
 
 
 def gate(components: list[dict], fail_on: str) -> list[dict]:
-    """Components at or above the fail_on priority (e.g. "P1-HIGH" fails on P0 and P1)."""
+    """Components at or above the fail_on priority (e.g. "P1-HIGH" fails on P0 and P1), excluding suppressed ones."""
     if fail_on in ("", "none", None):
         return []
     limit = PRIORITY_ORDER.index(fail_on)
     return [c for c in components
-            if _props(c).get("pqc:hndl-priority") in PRIORITY_ORDER[: limit + 1]]
+            if _props(c).get("pqc:suppressed") != "true"
+            and _props(c).get("pqc:hndl-priority") in PRIORITY_ORDER[: limit + 1]]

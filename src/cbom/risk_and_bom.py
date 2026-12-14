@@ -117,9 +117,15 @@ def _context_properties(ctx: dict) -> list[dict]:
     props = []
     for key, name in (("wrapped_by", "pqc:wrapped-by"), ("reachability", "pqc:reachability"),
                       ("exposure_upgraded_from", "pqc:exposure-upgraded-from"), ("confidence", "pqc:confidence"),
-                      ("reported_by", "pqc:reported-by"), ("reasoning", "pqc:agent-reasoning")):
+                      ("reported_by", "pqc:reported-by"), ("reasoning", "pqc:agent-reasoning"),
+                      ("ttl_override", "pqc:ttl-override"),
+                      ("suppression_reason", "pqc:suppression-reason"),
+                      ("suppression_reviewer", "pqc:suppression-reviewer"),
+                      ("suppression_expires", "pqc:suppression-expires")):
         if ctx.get(key):
             props.append({"name": name, "value": str(ctx[key])[:500]})
+    if ctx.get("suppressed"):
+        props.append({"name": "pqc:suppressed", "value": "true"})
     if ctx.get("entry_points"):
         props.append({"name": "pqc:entry-points", "value": "; ".join(ctx["entry_points"][:5])})
     if ctx.get("callers"):
@@ -127,24 +133,92 @@ def _context_properties(ctx: dict) -> list[dict]:
     return props
 
 
+CYCLONEDX_PRIMITIVES = frozenset({
+    "drbg", "mac", "block-cipher", "stream-cipher", "signature", "hash", "pke",
+    "xof", "kdf", "key-agree", "kem", "ae", "combiner", "other", "unknown",
+})
+CYCLONEDX_ALG_PROP_KEYS = frozenset({
+    "primitive", "parameterSetIdentifier", "curve", "executionEnvironment",
+    "implementationPlatform", "certificationLevel", "mode", "padding",
+    "cryptoFunctions", "classicalSecurityLevel", "nistQuantumSecurityLevel",
+})
+_ALG_OIDS = {
+    "ML-KEM-512": "2.16.840.1.101.3.4.4.1",
+    "ML-KEM-768": "2.16.840.1.101.3.4.4.2",
+    "ML-KEM-1024": "2.16.840.1.101.3.4.4.3",
+    "ML-DSA-44": "2.16.840.1.101.3.4.3.17",
+    "ML-DSA-65": "2.16.840.1.101.3.4.3.18",
+    "ML-DSA-87": "2.16.840.1.101.3.4.3.19",
+    "SLH-DSA-SHA2-128S": "2.16.840.1.101.3.4.3.20",
+    "SLH-DSA-SHA2-128F": "2.16.840.1.101.3.4.3.21",
+    "SLH-DSA-SHA2-192S": "2.16.840.1.101.3.4.3.22",
+    "SLH-DSA-SHA2-192F": "2.16.840.1.101.3.4.3.23",
+    "SLH-DSA-SHA2-256S": "2.16.840.1.101.3.4.3.24",
+    "SLH-DSA-SHA2-256F": "2.16.840.1.101.3.4.3.25",
+    "RSA": "1.2.840.113549.1.1.1",
+    "ECDSA": "1.2.840.10045.2.1",
+    "ED25519": "1.3.101.112",
+    "ED448": "1.3.101.113",
+    "X25519": "1.3.101.110",
+    "X448": "1.3.101.111",
+    "MD5": "1.2.840.113549.2.5",
+    "SHA-1": "1.3.14.3.2.26",
+}
+
+
+def _algorithm_oid(alg: str) -> str | None:
+    u = alg.upper()
+    for key, oid in _ALG_OIDS.items():
+        if u == key or u.startswith(key + "-") or u.startswith(key + "_"):
+            return oid
+    return None
+
+
+def _algorithm_properties(f: CryptoFinding) -> dict:
+    prim = f.primitive if f.primitive in CYCLONEDX_PRIMITIVES else "other"
+    alg_u = f.algorithm.upper()
+    ap: dict = {
+        "primitive": prim,
+        "nistQuantumSecurityLevel": int(f.nist_quantum_level),
+    }
+    m_param = re.search(r"(?<!\d)(512|768|1024|2048|3072|4096|44|65|87|128|192|256|384|521)(?!\d)", f.algorithm)
+    if m_param:
+        ap["parameterSetIdentifier"] = m_param.group(1)
+    m_curve = re.search(r"(?i)\b(secp256r1|secp384r1|secp521r1|secp256k1|prime256v1|x25519|x448|ed25519|ed448|p-?256|p-?384|p-?521)\b", f.algorithm)
+    if m_curve:
+        ap["curve"] = m_curve.group(1)
+    if any(w in alg_u for w in ("MD5", "SHA-1", "SHA1", "RC4", "DES", "3DES")):
+        ap["classicalSecurityLevel"] = 0
+    elif f.nist_quantum_level >= 5 or "4096" in alg_u or "P-521" in alg_u or "P521" in alg_u or "AES-256" in alg_u:
+        ap["classicalSecurityLevel"] = 256
+    elif f.nist_quantum_level == 3 or "384" in alg_u or "768" in alg_u or "65" in alg_u:
+        ap["classicalSecurityLevel"] = 192
+    elif "2048" in alg_u:
+        ap["classicalSecurityLevel"] = 112
+    else:
+        ap["classicalSecurityLevel"] = 128
+    return ap
+
+
 def component_for(f: CryptoFinding, ref: str) -> dict:
     risk = score_hndl_risk(f)
     m, c = mosca(f), compliance(f)
-    return {
+    crypto_props: dict = {
+        "assetType": "algorithm",
+        "algorithmProperties": _algorithm_properties(f),
+    }
+    oid = _algorithm_oid(f.algorithm)
+    if oid:
+        crypto_props["oid"] = oid
+    comp: dict = {
         "type": "cryptographic-asset",
         "bom-ref": ref,
         "name": f.algorithm,
-        "cryptoProperties": {
-            "assetType": "algorithm",
-            "algorithmProperties": {
-                "primitive": f.primitive,
-                "algorithmFamily": f.algorithm.split("-")[0].split("_")[0],
-                "nistQuantumSecurityLevel": f.nist_quantum_level,
-            },
-        },
+        "cryptoProperties": crypto_props,
         "properties": [
             {"name": "pqc:source", "value": f.source},
             {"name": "pqc:location", "value": f.location},
+            {"name": "pqc:algorithm-family", "value": f.algorithm.split("-")[0].split("_")[0]},
             {"name": "pqc:hndl-priority", "value": risk["priority"]},
             {"name": "pqc:hndl-score", "value": str(risk["score"])},
             {"name": "pqc:remediation", "value": f.remediation_hint},
@@ -160,6 +234,57 @@ def component_for(f: CryptoFinding, ref: str) -> dict:
             *_context_properties(getattr(f, "context", None) or {}),
         ],
     }
+    # Official CycloneDX 1.6/1.7 evidence.occurrences for file-backed findings
+    if f.location and not f.source.startswith(("aws_kms", "gcp_kms", "azure_kv", "vault", "k8s", "endpoint")):
+        lm = re.match(r"^(.*?):(\d+)$", f.location)
+        occ: dict = {"location": lm.group(1) if lm else f.location}
+        if lm:
+            occ["line"] = int(lm.group(2))
+        if getattr(f, "evidence", ""):
+            occ["additionalContext"] = f.evidence[:200]
+        comp["evidence"] = {"occurrences": [occ]}
+    return comp
+
+
+def validate_cyclonedx_cbom(cbom: dict) -> list[str]:
+    """Validate structural conformance against CycloneDX 1.7 CBOM schema rules. Returns list of errors."""
+    errors: list[str] = []
+    if cbom.get("bomFormat") != "CycloneDX":
+        errors.append("bomFormat must be 'CycloneDX'")
+    if cbom.get("specVersion") not in ("1.6", "1.7"):
+        errors.append(f"unexpected specVersion {cbom.get('specVersion')!r}")
+    if not str(cbom.get("serialNumber", "")).startswith("urn:uuid:"):
+        errors.append("serialNumber must be a urn:uuid")
+    if not isinstance(cbom.get("version"), int) or cbom["version"] < 1:
+        errors.append("version must be a positive integer")
+    seen_refs: set[str] = set()
+    for i, comp in enumerate(cbom.get("components") or []):
+        ref = comp.get("bom-ref", f"[{i}]")
+        if ref in seen_refs:
+            errors.append(f"duplicate bom-ref {ref!r}")
+        seen_refs.add(ref)
+        if comp.get("type") != "cryptographic-asset":
+            errors.append(f"{ref}: type must be 'cryptographic-asset'")
+        cp = comp.get("cryptoProperties") or {}
+        if cp.get("assetType") not in ("algorithm", "certificate", "protocol", "related-crypto-material"):
+            errors.append(f"{ref}: invalid assetType {cp.get('assetType')!r}")
+        ap = cp.get("algorithmProperties")
+        if cp.get("assetType") == "algorithm":
+            if not isinstance(ap, dict):
+                errors.append(f"{ref}: missing algorithmProperties")
+            else:
+                extra = set(ap) - CYCLONEDX_ALG_PROP_KEYS
+                if extra:
+                    errors.append(f"{ref}: non-standard algorithmProperties keys {sorted(extra)}")
+                if ap.get("primitive") not in CYCLONEDX_PRIMITIVES:
+                    errors.append(f"{ref}: invalid primitive {ap.get('primitive')!r}")
+                lvl = ap.get("nistQuantumSecurityLevel")
+                if not isinstance(lvl, int) or not 0 <= lvl <= 6:
+                    errors.append(f"{ref}: nistQuantumSecurityLevel must be int 0..6, got {lvl!r}")
+        for prop in comp.get("properties") or []:
+            if not isinstance(prop.get("name"), str) or not isinstance(prop.get("value"), str):
+                errors.append(f"{ref}: property name/value must be strings")
+    return errors
 
 
 def build_cyclonedx_1_7_cbom(findings: list[CryptoFinding]) -> dict:
@@ -170,7 +295,7 @@ def build_cyclonedx_1_7_cbom(findings: list[CryptoFinding]) -> dict:
         "version": 1,
         "metadata": {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "tools": {"components": [{"type": "application", "name": "pqc-cbom-engine", "version": "2.2.0"}]},
+            "tools": {"components": [{"type": "application", "name": "pqc-cbom-engine", "version": "2.3.0"}]},
             "properties": [{"name": "pqc:crqc-planning-year", "value": str(crqc_year())}],
         },
         "components": [component_for(f, f"crypto-{idx:03d}") for idx, f in enumerate(findings, start=1)],
