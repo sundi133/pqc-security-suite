@@ -28,7 +28,7 @@ from pathlib import Path
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from src.agents.artifacts import verify_audit_pack
@@ -36,7 +36,16 @@ from src.cbom.binary_scanner import scan_artifact_bytes
 from src.cbom.repo_scanner import scan_repository
 from src.cbom.risk_and_bom import build_cyclonedx_1_7_cbom, validate_cyclonedx_cbom
 from src.cbom.sarif import cbom_to_sarif
-from src.platform.auth import auth_configured, check_rbac
+from src.platform.auth import (
+    SESSION_COOKIE,
+    TOKEN_COOKIE,
+    auth_configured,
+    auth_required,
+    authenticate_request,
+    check_rbac,
+    signup_allowed,
+    validate_raw_token,
+)
 from src.platform.evidence_pack import build_auditor_evidence_pack_zip, simulate_migration_roadmap
 from src.platform.frameworks import (
     create_signed_attestation,
@@ -73,6 +82,7 @@ from src.web.agent_discovery import (
     build_mcp_manifest,
     build_openapi_spec,
 )
+from src.web.auth_ui import render_login_html
 from src.web.trust_center import (
     build_trust_summary,
     render_trust_badge_svg,
@@ -163,12 +173,16 @@ def _check_probe_policy(host: str) -> str | None:
 
 
 def _check_auth(request: Request, min_role: str = "viewer") -> JSONResponse | None:
-    principal, err = check_rbac(request, min_role=min_role)
+    principal, err = check_rbac(request, min_role=min_role, store=_store(request))
     if err is not None:
         body, status_code = err
         return JSONResponse(body, status_code=status_code)
     request.state.principal = principal
     return None
+
+
+def _is_https(request: Request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
 
 
 def grade_endpoint(res: dict) -> dict:
@@ -253,9 +267,140 @@ def _run_target_probe(raw_target: str, origin: str = "") -> tuple[dict | None, s
     return res, None, 200
 
 
-# ------------------------------------------------------------------ core endpoints
-async def index(request: Request) -> HTMLResponse:
+# ------------------------------------------------------------------ core endpoints & browser auth
+async def index(request: Request) -> Response:
+    store = _store(request)
+    if auth_required(store):
+        principal, err = authenticate_request(request, store=store)
+        if err or principal is None:
+            return RedirectResponse(url="/login", status_code=302)
     return HTMLResponse(DASHBOARD_HTML)
+
+
+async def login_page(request: Request) -> HTMLResponse:
+    store = _store(request)
+    return HTMLResponse(render_login_html(
+        first_run=(store.user_count() == 0),
+        allow_signup=signup_allowed(),
+        default_tab="signin",
+    ))
+
+
+async def signup_page(request: Request) -> HTMLResponse:
+    store = _store(request)
+    return HTMLResponse(render_login_html(
+        first_run=(store.user_count() == 0),
+        allow_signup=signup_allowed(),
+        default_tab="signup",
+    ))
+
+
+async def api_auth_signup(request: Request) -> JSONResponse:
+    store = _store(request)
+    if not signup_allowed() and store.user_count() > 0:
+        if auth_err := _check_auth(request, min_role="admin"):
+            return JSONResponse({"error": "Self-service signup is disabled by administrator (PQC_ALLOW_SIGNUP=false)."}, status_code=403)
+    try:
+        body = await request.json()
+        user = store.create_user(
+            email=str(body.get("email") or ""),
+            name=str(body.get("name") or ""),
+            password=str(body.get("password") or ""),
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+
+    token = store.create_session(user["id"])
+    store.record_activity(
+        actor_type="human", actor_name=user["name"], channel="ui",
+        action="user_signup", target=user["email"], status="ok",
+        summary=f"Created account {user['email']} with role '{user['role']}'.",
+    )
+    resp = JSONResponse({"user": user}, status_code=201)
+    resp.set_cookie(
+        SESSION_COOKIE, token, httponly=True, samesite="lax",
+        secure=_is_https(request), max_age=72 * 3600, path="/",
+    )
+    return resp
+
+
+async def api_auth_login(request: Request) -> JSONResponse:
+    store = _store(request)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    user = store.verify_user_credentials(str(body.get("email") or ""), str(body.get("password") or ""))
+    if user is None:
+        return JSONResponse({"error": "Invalid email or password."}, status_code=401)
+    token = store.create_session(user["id"])
+    store.record_activity(
+        actor_type="human", actor_name=user["name"], channel="ui",
+        action="user_login", target=user["email"], status="ok",
+        summary=f"Signed in as {user['email']} ({user['role']}).",
+    )
+    resp = JSONResponse({"user": user})
+    resp.set_cookie(
+        SESSION_COOKIE, token, httponly=True, samesite="lax",
+        secure=_is_https(request), max_age=72 * 3600, path="/",
+    )
+    return resp
+
+
+async def api_auth_token_login(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    raw_tok = str(body.get("token") or "").strip()
+    principal, err = validate_raw_token(raw_tok, actor_type="human", actor_name="token-user", channel="ui")
+    if err or principal is None:
+        return JSONResponse({"error": err or "Invalid API key or SSO token."}, status_code=401)
+    resp = JSONResponse({"principal": principal.to_dict()})
+    resp.set_cookie(
+        TOKEN_COOKIE, raw_tok, httponly=True, samesite="lax",
+        secure=_is_https(request), max_age=24 * 3600, path="/",
+    )
+    return resp
+
+
+async def api_auth_logout(request: Request) -> JSONResponse:
+    sess = request.cookies.get(SESSION_COOKIE, "").strip()
+    if sess:
+        _store(request).delete_session(sess)
+    resp = JSONResponse({"signed_out": True})
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    resp.delete_cookie(TOKEN_COOKIE, path="/")
+    return resp
+
+
+async def api_users_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    return JSONResponse({"users": _store(request).list_users()})
+
+
+async def api_users_update(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    try:
+        body = await request.json()
+        role = str(body.get("role") or "")
+        active = body.get("active") if "active" in body else None
+        rec = _store(request).update_user_role(request.path_params["user_id"], role, active=active)
+    except (ValueError, TypeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if rec is None:
+        return JSONResponse({"error": "User not found."}, status_code=404)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="update_user_role", target=rec["email"], status="ok",
+        summary=f"Updated {rec['email']} role -> {rec['role']} (active={rec['active']})",
+    )
+    return JSONResponse({"user": rec})
 
 
 async def health(request: Request) -> JSONResponse:
@@ -279,7 +424,7 @@ async def health(request: Request) -> JSONResponse:
         "liboqs_version": liboqs_ver,
         "openssl_mlkem": openssl_mlkem,
         "scan_root_configured": bool(os.environ.get("PQC_WEB_SCAN_ROOT", "").strip()),
-        "auth_enabled": auth_configured(),
+        "auth_enabled": auth_required(_store(request)),
         "rbac_enabled": bool(os.environ.get("PQC_RBAC_KEYS", "").strip()),
         "oidc_enabled": bool(
             os.environ.get("PQC_OIDC_JWKS_URL", "").strip()
@@ -1229,6 +1374,8 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
 
     application = Starlette(lifespan=lifespan, routes=[
         Route("/", index, methods=["GET"]),
+        Route("/login", login_page, methods=["GET"]),
+        Route("/signup", signup_page, methods=["GET"]),
         Route("/trust", trust_center_page, methods=["GET"]),
         Route("/trust/badge.svg", trust_center_badge, methods=["GET"]),
         Route("/api/v1/trust", api_trust_summary, methods=["GET"]),
@@ -1238,6 +1385,12 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
         Route("/.well-known/mcp.json", mcp_manifest, methods=["GET"]),
         Route("/api/v1/health", health, methods=["GET"]),
         Route("/api/v1/auth/whoami", api_auth_whoami, methods=["GET"]),
+        Route("/api/v1/auth/signup", api_auth_signup, methods=["POST"]),
+        Route("/api/v1/auth/login", api_auth_login, methods=["POST"]),
+        Route("/api/v1/auth/token-login", api_auth_token_login, methods=["POST"]),
+        Route("/api/v1/auth/logout", api_auth_logout, methods=["POST"]),
+        Route("/api/v1/users", api_users_list, methods=["GET"]),
+        Route("/api/v1/users/{user_id}", api_users_update, methods=["PATCH"]),
         Route("/api/v1/activity", api_activity_list, methods=["GET"]),
         Route("/api/v1/probe", api_probe, methods=["POST"]),
         Route("/api/v1/scan", api_scan, methods=["POST"]),

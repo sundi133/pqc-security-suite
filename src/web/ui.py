@@ -475,6 +475,9 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
     </nav>
 
+    <div id="sidebar-user" style="padding:10px 12px;border-top:1px solid var(--border)">
+      <a class="btn btn-outline btn-sm" style="width:100%" href="/login">Sign In / Sign Up</a>
+    </div>
     <div class="sidebar-footer">
       <span class="badge badge-mono">FIPS 203/204/205</span>
       <span id="sidebar-ver">v3.0.0</span>
@@ -1036,6 +1039,25 @@ DASHBOARD_HTML = r"""<!doctype html>
             </div>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Team Accounts &amp; RBAC Roles</h2>
+              <p class="card-desc">Manage local accounts created via <code>/signup</code>. First user is automatically <code>admin</code>; only <code>approver</code>/<code>admin</code> can approve waivers and sign attestations.</p>
+            </div>
+            <a class="btn btn-outline btn-sm" href="/signup">+ Invite / Sign Up Page</a>
+          </div>
+          <div class="card-content">
+            <div id="users-msg"></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Created</th></tr></thead>
+                <tbody id="users-tbody"><tr><td colspan="5" style="text-align:center;color:var(--muted-foreground);padding:18px">No user accounts created yet.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -1097,7 +1119,7 @@ function navigate(view, updateHash = true) {
   if (view === 'agility') loadAgility();
   if (view === 'governance') { loadWaivers(); loadAttestations(); }
   if (view === 'agents') { renderMcpSnippet(); loadActivity(activityActorFilter); }
-  if (view === 'webhooks') loadWebhooks();
+  if (view === 'webhooks') { loadWebhooks(); loadUsers(); }
 }
 
 function showSubtab(group, paneId, btn) {
@@ -1147,6 +1169,74 @@ async function checkHealth() {
     document.getElementById('health-dot').className = 'dot offline';
     document.getElementById('health-text').textContent = 'API offline';
   }
+  loadCurrentUser();
+}
+
+async function loadCurrentUser() {
+  const box = document.getElementById('sidebar-user');
+  if (!box) return;
+  try {
+    const r = await fetch('/api/v1/auth/whoami');
+    if (r.status === 401) { window.location.href = '/login'; return; }
+    const d = await r.json();
+    const p = d.principal || {};
+    if (p.auth_mode === 'open') {
+      box.innerHTML = `<div style="display:flex;flex-direction:column;gap:6px">
+        <div style="font-size:11.5px;color:var(--muted-foreground)">Open local mode</div>
+        <a class="btn btn-outline btn-sm" style="width:100%" href="/signup">Sign In / Sign Up</a>
+      </div>`;
+    } else {
+      box.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <div style="min-width:0">
+          <div style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</div>
+          <div style="display:flex;align-items:center;gap:5px;margin-top:2px">
+            <span class="badge badge-mono badge-info" style="padding:1px 5px;font-size:10px">${esc(p.role)}</span>
+            <span style="font-size:11px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.email || p.auth_mode)}</span>
+          </div>
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="doSignOut()" title="Sign out">Out</button>
+      </div>`;
+    }
+  } catch {}
+}
+
+async function doSignOut() {
+  await fetch('/api/v1/auth/logout', { method: 'POST' });
+  window.location.href = '/login';
+}
+
+async function loadUsers() {
+  const tbody = document.getElementById('users-tbody'), msg = document.getElementById('users-msg');
+  if (!tbody) return;
+  try {
+    const r = await fetch('/api/v1/users');
+    if (r.status === 403) {
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted-foreground);padding:18px">Admin role required to view and manage team accounts.</td></tr>';
+      return;
+    }
+    const d = await r.json();
+    const list = d.users || [];
+    tbody.innerHTML = list.length ? list.map(u => `<tr>
+      <td class="nowrap"><strong>${esc(u.name)}</strong></td>
+      <td class="nowrap"><code>${esc(u.email)}</code></td>
+      <td class="nowrap"><select class="select" style="height:28px;font-size:12px;width:120px" onchange="changeUserRole('${esc(u.id)}', this.value)">
+        ${['viewer','operator','approver','admin'].map(rl => `<option value="${rl}" ${u.role===rl?'selected':''}>${rl}</option>`).join('')}
+      </select></td>
+      <td class="nowrap">${u.active ? '<span class="badge badge-ok">active</span>' : '<span class="badge badge-err">disabled</span>'}</td>
+      <td class="nowrap cell-muted">${esc(u.created_at.slice(0,19).replace('T',' '))}Z</td>
+    </tr>`).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted-foreground);padding:18px">No user accounts created yet. Click &ldquo;Sign In / Sign Up&rdquo; to bootstrap your first Admin account.</td></tr>';
+  } catch (e) { if (msg) msg.innerHTML = `<div class="alert alert-err">${esc(e.message)}</div>`; }
+}
+
+async function changeUserRole(uid, role) {
+  const r = await fetch(`/api/v1/users/${encodeURIComponent(uid)}`, {
+    method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ role }),
+  });
+  const d = await r.json();
+  const msg = document.getElementById('users-msg');
+  if (!r.ok) { msg.innerHTML = `<div class="alert alert-err" style="margin-bottom:10px">${esc(d.error)}</div>`; return; }
+  msg.innerHTML = `<div class="alert alert-ok" style="margin-top:0;margin-bottom:10px">Updated <code>${esc(d.user.email)}</code> to <strong>${esc(d.user.role)}</strong>.</div>`;
+  loadCurrentUser();
 }
 
 // ------------------------------------------------------------------ DASHBOARD & COMPLIANCE
