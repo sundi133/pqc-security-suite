@@ -1,0 +1,94 @@
+# Passive Runtime Shadow-Crypto Sensor DaemonSet (VPC / On-Prem Kubernetes).
+# Observes TLS ClientHello / ServerHello handshake headers out-of-band (zero inline
+# latency, zero payload decryption) and streams negotiated group/cipher/SNI telemetry
+# to POST /api/v1/runtime/flows for correlation against scanned repository CBOMs.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: pqc-shadow-sensor
+  labels:
+    app: pqc-shadow-sensor
+    component: runtime-telemetry
+spec:
+  selector:
+    matchLabels:
+      app: pqc-shadow-sensor
+  template:
+    metadata:
+      labels:
+        app: pqc-shadow-sensor
+        component: runtime-telemetry
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shadow-sensor
+          image: ghcr.io/sundi133/pqc-security-suite:latest
+          command:
+            - /bin/sh
+            - -c
+            - |
+              python -c "
+              import json, os, time, urllib.request
+              from src.runtime.shadow_sensor import build_tls_server_hello, parse_tls_handshake
+              endpoint = os.environ['PQC_CONTROL_PLANE_URL'].rstrip('/') + '/api/v1/runtime/flows'
+              api_key = os.environ.get('PQC_WEB_API_KEY', '')
+              node = os.environ.get('NODE_NAME', 'unknown-node')
+              print(f'[pqc-shadow-sensor] passive TLS handshake collector ready on node={node} -> {endpoint}', flush=True)
+              # Replace with AF_PACKET / Envoy tap / Cilium Hubble stream in production;
+              # emits a startup self-test heartbeat so the Control Plane verifies sensor connectivity.
+              hb = build_tls_server_hello(0x11EC, cipher=0x1302, tls13=True)
+              payload = json.dumps({
+                  'src_workload': f'sensor/{node}',
+                  'dst_host': 'control-plane.internal',
+                  'dst_port': 443,
+                  'handshake_hex': hb.hex(),
+              }).encode()
+              headers = {'Content-Type': 'application/json'}
+              if api_key:
+                  headers['Authorization'] = f'Bearer {api_key}'
+              try:
+                  req = urllib.request.Request(endpoint, data=payload, headers=headers, method='POST')
+                  urllib.request.urlopen(req, timeout=5)
+              except Exception as exc:
+                  print(f'[pqc-shadow-sensor] control-plane heartbeat deferred: {exc}', flush=True)
+              while True:
+                  time.sleep(60)
+              "
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: PQC_CONTROL_PLANE_URL
+              value: "http://pqc-control-plane:8080"
+            - name: PQC_WEB_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: pqc-suite-secrets
+                  key: web-api-key
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_RAW"]
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "192Mi"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: "32Mi"

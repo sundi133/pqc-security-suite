@@ -11,8 +11,10 @@ Environment configuration:
 """
 from __future__ import annotations
 
+import base64
 import hmac
 import ipaddress
+import json
 import os
 import shutil
 import socket
@@ -43,6 +45,14 @@ from src.redteam.identity_probe import probe_identity
 from src.redteam.ssh_probe import probe_ssh_kex
 from src.redteam.targets import TargetError, host_matches, parse_target
 from src.redteam.tls_probe import probe_endpoint_pqc
+from src.runtime.agility_service import ManagedAgilityService
+from src.runtime.canary import run_pqc_canary
+from src.runtime.shadow_sensor import (
+    TLSParseError,
+    classify_runtime_flow,
+    correlate_shadow_status,
+    parse_tls_handshake,
+)
 from src.web.ui import DASHBOARD_HTML
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -54,6 +64,14 @@ def _store(request: Request) -> PlatformStore:
         st = PlatformStore()
         request.app.state.store = st
     return st
+
+
+def _agility(request: Request) -> ManagedAgilityService:
+    svc = getattr(request.app.state, "agility", None)
+    if svc is None:
+        svc = ManagedAgilityService(_store(request))
+        request.app.state.agility = svc
+    return svc
 
 
 def _is_private_ip(addr: str) -> bool:
@@ -214,7 +232,7 @@ async def health(request: Request) -> JSONResponse:
     return JSONResponse({
         "status": "ok",
         "service": "pqc-security-suite",
-        "version": "2.4.0",
+        "version": "2.5.0",
         "liboqs_version": liboqs_ver,
         "openssl_mlkem": openssl_mlkem,
         "scan_root_configured": bool(os.environ.get("PQC_WEB_SCAN_ROOT", "").strip()),
@@ -503,6 +521,248 @@ async def api_attestation_verify(request: Request) -> JSONResponse:
     return JSONResponse(verify_attestation_record(att, pinned_pubkey_hex=pinned))
 
 
+# ------------------------------------------------------------------ Stage 3: managed crypto-agility APIs
+async def api_agility_policies_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    svc = _agility(request)
+    return JSONResponse({
+        "policies": svc.store.list_agility_policies(),
+        "reencrypt_jobs": svc.store.list_reencrypt_jobs(limit=20),
+    })
+
+
+async def api_agility_policies_create(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    try:
+        body = await request.json()
+        pol = _agility(request).create_policy(
+            name=str(body.get("name") or ""),
+            kem_alg=str(body.get("kem_alg") or "ML-KEM-768"),
+            hybrid_mode=bool(body.get("hybrid_mode", True)),
+            sig_alg=str(body.get("sig_alg") or "ML-DSA-65"),
+            rotation_days=int(body.get("rotation_days") or 90),
+            description=str(body.get("description") or ""),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse({"policy": pol}, status_code=201)
+
+
+async def api_agility_policy_rotate(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    try:
+        raw = await request.body()
+        body = json.loads(raw) if raw else {}
+        new_kem = str(body.get("kem_alg") or "").strip() or None
+        hyb = body.get("hybrid_mode") if "hybrid_mode" in body else None
+        pol = _agility(request).rotate_policy(
+            request.path_params["policy_name"], new_kem_alg=new_kem, hybrid_mode=hyb
+        )
+    except ValueError as exc:
+        code = 404 if "Unknown crypto-agility policy" in str(exc) else 400
+        return JSONResponse({"error": str(exc)}, status_code=code)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse({"policy": pol})
+
+
+async def api_agility_encrypt(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    try:
+        body = await request.json()
+        policy = str(body.get("policy") or "").strip()
+        if not policy:
+            return JSONResponse({"error": "Missing required field 'policy'."}, status_code=400)
+        if "plaintext_b64" in body:
+            pt = base64.b64decode(str(body["plaintext_b64"]))
+        elif "plaintext" in body:
+            pt = str(body["plaintext"]).encode("utf-8")
+        else:
+            return JSONResponse({"error": "Provide 'plaintext' or 'plaintext_b64'."}, status_code=400)
+        res = _agility(request).encrypt(policy, pt)
+    except ValueError as exc:
+        code = 404 if "Unknown crypto-agility policy" in str(exc) else 400
+        return JSONResponse({"error": str(exc)}, status_code=code)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(res)
+
+
+async def api_agility_decrypt(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    try:
+        body = await request.json()
+        policy = str(body.get("policy") or "").strip()
+        env = body.get("envelope")
+        if not policy or env is None:
+            return JSONResponse({"error": "Both 'policy' and 'envelope' are required."}, status_code=400)
+        env_str = env if isinstance(env, str) else json.dumps(env)
+        res = _agility(request).decrypt(policy, env_str)
+    except ValueError as exc:
+        code = 404 if "Unknown crypto-agility policy" in str(exc) else 400
+        return JSONResponse({"error": str(exc)}, status_code=code)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(res)
+
+
+async def api_agility_reencrypt_batch(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    try:
+        body = await request.json()
+        policy = str(body.get("policy") or "").strip()
+        envelopes = body.get("envelopes")
+        if not policy or not isinstance(envelopes, list):
+            return JSONResponse({"error": "'policy' and list field 'envelopes' are required."}, status_code=400)
+        res = _agility(request).reencrypt_batch(policy, envelopes)
+    except ValueError as exc:
+        code = 404 if "Unknown crypto-agility policy" in str(exc) else 400
+        return JSONResponse({"error": str(exc)}, status_code=code)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(res)
+
+
+# ------------------------------------------------------------------ Stage 3: passive shadow-crypto telemetry
+async def api_runtime_flows_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    store = _store(request)
+    only_shadow = request.query_params.get("only_shadow") in ("1", "true", "yes")
+    all_flows = store.list_runtime_flows(limit=200, only_shadow=False)
+    status_counts = Counter(f["pqc_status"] for f in all_flows)
+    flows = [f for f in all_flows if f["shadow"]] if only_shadow else all_flows[:50]
+    return JSONResponse({
+        "flows": flows,
+        "summary": {
+            "total": len(all_flows),
+            "shadow": sum(1 for f in all_flows if f["shadow"]),
+            "pqc_hybrid": status_counts.get("PQC_HYBRID", 0),
+            "classical_hndl": status_counts.get("CLASSICAL_HNDL", 0),
+            "deprecated_draft": status_counts.get("DEPRECATED_DRAFT", 0),
+            "tls12_legacy": status_counts.get("TLS12_LEGACY", 0),
+        },
+    })
+
+
+async def api_runtime_flows_ingest(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+
+    items = body.get("flows") if isinstance(body, dict) and isinstance(body.get("flows"), list) else [body]
+    if not items:
+        return JSONResponse({"error": "At least one runtime flow item is required."}, status_code=400)
+
+    store = _store(request)
+    known = store.known_inventory_hosts()
+    recorded: list[dict] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            return JSONResponse({"error": "Each flow entry must be a JSON object."}, status_code=400)
+        parsed: dict = {}
+        hex_raw = str(item.get("handshake_hex") or "").strip()
+        if hex_raw:
+            try:
+                parsed = parse_tls_handshake(bytes.fromhex(hex_raw))
+            except (ValueError, TLSParseError) as exc:
+                return JSONResponse({"error": f"Invalid TLS handshake_hex: {exc}"}, status_code=400)
+
+        sni = str(item.get("sni") or parsed.get("sni") or "").strip()
+        dst_host = str(item.get("dst_host") or sni or "").strip()
+        if not dst_host:
+            return JSONResponse({"error": "Flow requires 'dst_host' or TLS SNI."}, status_code=400)
+        tls_ver = str(item.get("tls_version") or parsed.get("tls_version") or "TLSv1.3")
+        neg_grp = str(
+            item.get("negotiated_group")
+            or parsed.get("negotiated_group")
+            or (parsed.get("supported_groups")[0] if parsed.get("supported_groups") else "")
+            or "X25519"
+        )
+        cipher = str(
+            item.get("cipher")
+            or parsed.get("selected_cipher")
+            or (parsed.get("ciphers")[0] if parsed.get("ciphers") else "")
+            or "TLS_AES_128_GCM_SHA256"
+        )
+        pqc_status, sym_cnsa = classify_runtime_flow(tls_ver, neg_grp, cipher)
+        if parsed.get("pqc_status") and not item.get("negotiated_group"):
+            pqc_status = parsed["pqc_status"]
+        shadow = correlate_shadow_status(dst_host, known)
+        rec = store.record_runtime_flow(
+            src_workload=str(item.get("src_workload") or "unknown-workload"),
+            dst_host=dst_host,
+            dst_port=int(item.get("dst_port") or 443),
+            protocol=str(item.get("protocol") or "tls"),
+            tls_version=tls_ver,
+            negotiated_group=neg_grp,
+            cipher=cipher,
+            sni=sni or dst_host,
+            pqc_status=pqc_status,
+            symmetric_cnsa2=sym_cnsa,
+            shadow=shadow,
+            record_bytes=int(item.get("record_bytes") or parsed.get("record_bytes") or 0),
+        )
+        recorded.append(rec)
+
+    return JSONResponse({"ingested": len(recorded), "flows": recorded}, status_code=201)
+
+
+async def api_runtime_parse_hello(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    try:
+        body = await request.json()
+        raw_hex = str(body.get("handshake_hex") or "").strip()
+        if not raw_hex:
+            return JSONResponse({"error": "Missing required field 'handshake_hex'."}, status_code=400)
+        parsed = parse_tls_handshake(bytes.fromhex(raw_hex))
+    except (ValueError, TLSParseError) as exc:
+        return JSONResponse({"error": f"Failed to parse TLS handshake: {exc}"}, status_code=400)
+    return JSONResponse({"parsed": parsed})
+
+
+# ------------------------------------------------------------------ Stage 3: PQC canary rollout & interop tester
+async def api_canary_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    return JSONResponse({"runs": _store(request).list_canary_runs(limit=25)})
+
+
+async def api_canary_run(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request):
+        return auth_err
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    raw_target = str(body.get("target") or "").strip()
+    if not raw_target:
+        return JSONResponse({"error": "Missing required field 'target'."}, status_code=400)
+    try:
+        t = parse_target(raw_target)
+    except TargetError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if t.wildcard:
+        return JSONResponse({"error": "Wildcard targets cannot be canary-tested directly."}, status_code=400)
+    if policy_err := _check_probe_policy(t.host):
+        return JSONResponse({"error": policy_err}, status_code=403)
+
+    result = run_pqc_canary(t.host, t.port)
+    run_meta = _store(request).record_canary_run(result)
+    return JSONResponse({"run": run_meta, "canary": result})
+
+
 def create_app(db_path: str | Path | None = None) -> Starlette:
     application = Starlette(routes=[
         Route("/", index, methods=["GET"]),
@@ -526,6 +786,18 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
         Route("/api/v1/attestations", api_attestations_create, methods=["POST"]),
         Route("/api/v1/attestations/{att_id}", api_attestation_get, methods=["GET"]),
         Route("/api/v1/attestations/{att_id}/verify", api_attestation_verify, methods=["GET"]),
+        # Stage 3: Managed Runtime Crypto-Agility, Passive Shadow-Crypto Telemetry & PQC Canary Rollout
+        Route("/api/v1/agility/policies", api_agility_policies_list, methods=["GET"]),
+        Route("/api/v1/agility/policies", api_agility_policies_create, methods=["POST"]),
+        Route("/api/v1/agility/policies/{policy_name}/rotate", api_agility_policy_rotate, methods=["POST"]),
+        Route("/api/v1/agility/encrypt", api_agility_encrypt, methods=["POST"]),
+        Route("/api/v1/agility/decrypt", api_agility_decrypt, methods=["POST"]),
+        Route("/api/v1/agility/reencrypt-batch", api_agility_reencrypt_batch, methods=["POST"]),
+        Route("/api/v1/runtime/flows", api_runtime_flows_list, methods=["GET"]),
+        Route("/api/v1/runtime/flows", api_runtime_flows_ingest, methods=["POST"]),
+        Route("/api/v1/runtime/parse-hello", api_runtime_parse_hello, methods=["POST"]),
+        Route("/api/v1/canary", api_canary_list, methods=["GET"]),
+        Route("/api/v1/canary/run", api_canary_run, methods=["POST"]),
     ])
     application.state.store = PlatformStore(db_path)
     return application

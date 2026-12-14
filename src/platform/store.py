@@ -128,6 +128,62 @@ CREATE TABLE IF NOT EXISTS attestations (
     signature_hex TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS agility_policies (
+    name TEXT PRIMARY KEY,
+    kem_alg TEXT NOT NULL,
+    hybrid_mode INTEGER NOT NULL DEFAULT 1,
+    sig_alg TEXT NOT NULL DEFAULT 'ML-DSA-65',
+    active_key_id TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    rotation_days INTEGER NOT NULL DEFAULT 90,
+    description TEXT NOT NULL DEFAULT '',
+    keyring_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reencrypt_jobs (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    policy_name TEXT NOT NULL,
+    target_key_id TEXT NOT NULL,
+    target_alg TEXT NOT NULL,
+    total INTEGER NOT NULL DEFAULT 0,
+    upgraded INTEGER NOT NULL DEFAULT 0,
+    already_current INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS runtime_flows (
+    id TEXT PRIMARY KEY,
+    observed_at TEXT NOT NULL,
+    src_workload TEXT NOT NULL DEFAULT '',
+    dst_host TEXT NOT NULL,
+    dst_port INTEGER NOT NULL DEFAULT 443,
+    protocol TEXT NOT NULL DEFAULT 'tls',
+    tls_version TEXT NOT NULL DEFAULT '',
+    negotiated_group TEXT NOT NULL DEFAULT '',
+    cipher TEXT NOT NULL DEFAULT '',
+    sni TEXT NOT NULL DEFAULT '',
+    pqc_status TEXT NOT NULL DEFAULT 'CLASSICAL_HNDL',
+    symmetric_cnsa2 INTEGER NOT NULL DEFAULT 0,
+    shadow INTEGER NOT NULL DEFAULT 0,
+    record_bytes INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS canary_runs (
+    id TEXT PRIMARY KEY,
+    ran_at TEXT NOT NULL,
+    target TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    hybrid_ms REAL,
+    classical_ms REAL,
+    overhead_ms REAL,
+    chain_bytes INTEGER NOT NULL DEFAULT 0,
+    projected_mldsa_bytes INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT NOT NULL
+);
 """
 
 
@@ -498,6 +554,206 @@ class PlatformStore:
             rows = conn.execute(
                 """SELECT id, created_at, org_name, period, overall_score, signature_alg, public_key_sha256
                    FROM attestations ORDER BY created_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------ Stage 3: managed crypto-agility policies
+    @staticmethod
+    def _decode_policy(row, include_keyring: bool = False) -> dict:
+        d = dict(row)
+        ring = json.loads(d.pop("keyring_json") or "{}")
+        d["hybrid_mode"] = bool(d["hybrid_mode"])
+        d["key_count"] = len(ring)
+        d["key_ids"] = list(ring.keys())
+        if include_keyring:
+            d["keyring"] = ring
+        return d
+
+    def save_agility_policy(
+        self,
+        *,
+        name: str,
+        kem_alg: str,
+        hybrid_mode: bool,
+        sig_alg: str,
+        active_key_id: str,
+        rotation_days: int,
+        description: str,
+        keyring: dict,
+        version: int,
+    ) -> dict:
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO agility_policies (name, kem_alg, hybrid_mode, sig_alg, active_key_id,
+                   version, rotation_days, description, keyring_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(name) DO UPDATE SET
+                     kem_alg=excluded.kem_alg,
+                     hybrid_mode=excluded.hybrid_mode,
+                     sig_alg=excluded.sig_alg,
+                     active_key_id=excluded.active_key_id,
+                     version=excluded.version,
+                     rotation_days=excluded.rotation_days,
+                     description=excluded.description,
+                     keyring_json=excluded.keyring_json,
+                     updated_at=excluded.updated_at""",
+                (
+                    name, kem_alg, 1 if hybrid_mode else 0, sig_alg, active_key_id,
+                    int(version), int(rotation_days), description, json.dumps(keyring), now, now,
+                ),
+            )
+        return self.get_agility_policy(name, include_keyring=False)
+
+    def get_agility_policy(self, name: str, include_keyring: bool = False) -> dict | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM agility_policies WHERE name = ?", (name,)).fetchone()
+        return self._decode_policy(row, include_keyring=include_keyring) if row else None
+
+    def list_agility_policies(self) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM agility_policies ORDER BY name ASC").fetchall()
+        return [self._decode_policy(r, include_keyring=False) for r in rows]
+
+    def record_reencrypt_job(
+        self,
+        *,
+        policy_name: str,
+        target_key_id: str,
+        target_alg: str,
+        total: int,
+        upgraded: int,
+        already_current: int,
+        failed: int,
+    ) -> dict:
+        jid = f"reenc-{uuid.uuid4().hex[:8]}"
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO reencrypt_jobs (id, created_at, policy_name, target_key_id, target_alg,
+                   total, upgraded, already_current, failed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (jid, now, policy_name, target_key_id, target_alg,
+                 int(total), int(upgraded), int(already_current), int(failed)),
+            )
+        return {
+            "id": jid, "created_at": now, "policy_name": policy_name,
+            "target_key_id": target_key_id, "target_alg": target_alg,
+            "total": int(total), "upgraded": int(upgraded),
+            "already_current": int(already_current), "failed": int(failed),
+        }
+
+    def list_reencrypt_jobs(self, limit: int = 25) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM reencrypt_jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------ Stage 3: passive runtime shadow-crypto flows
+    def known_inventory_hosts(self) -> set[str]:
+        """Hostnames known via scanned repository outbound deps or continuously monitored endpoints."""
+        hosts: set[str] = set()
+        for ep in self.list_endpoints():
+            h = ep["target"].split("://")[-1].split("/")[0].split(":")[0].lower().strip("[]").rstrip(".")
+            if h:
+                hosts.add(h)
+        for s in self.latest_scans_by_repo():
+            for h in (s.get("ledger") or {}).get("outbound_endpoints") or {}:
+                clean = str(h).lower().split(":")[0].strip("[]").rstrip(".")
+                if clean:
+                    hosts.add(clean)
+        for v in self.list_vendors(only_referenced=True):
+            for h in [v["primary_host"], *(v.get("referenced_hosts") or [])]:
+                clean = str(h).lower().split(":")[0].strip("[]").rstrip(".")
+                if clean:
+                    hosts.add(clean)
+        return hosts
+
+    def record_runtime_flow(
+        self,
+        *,
+        src_workload: str,
+        dst_host: str,
+        dst_port: int = 443,
+        protocol: str = "tls",
+        tls_version: str = "",
+        negotiated_group: str = "",
+        cipher: str = "",
+        sni: str = "",
+        pqc_status: str = "CLASSICAL_HNDL",
+        symmetric_cnsa2: bool = False,
+        shadow: bool = False,
+        record_bytes: int = 0,
+    ) -> dict:
+        fid = f"flow-{uuid.uuid4().hex[:10]}"
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO runtime_flows (id, observed_at, src_workload, dst_host, dst_port, protocol,
+                   tls_version, negotiated_group, cipher, sni, pqc_status, symmetric_cnsa2, shadow, record_bytes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    fid, now, src_workload[:160], dst_host.lower()[:255], int(dst_port), protocol[:16],
+                    tls_version[:32], negotiated_group[:64], cipher[:80], sni[:255],
+                    pqc_status[:32], 1 if symmetric_cnsa2 else 0, 1 if shadow else 0, int(record_bytes),
+                ),
+            )
+        return {
+            "id": fid, "observed_at": now, "src_workload": src_workload, "dst_host": dst_host.lower(),
+            "dst_port": int(dst_port), "protocol": protocol, "tls_version": tls_version,
+            "negotiated_group": negotiated_group, "cipher": cipher, "sni": sni,
+            "pqc_status": pqc_status, "symmetric_cnsa2": bool(symmetric_cnsa2),
+            "shadow": bool(shadow), "record_bytes": int(record_bytes),
+        }
+
+    def list_runtime_flows(self, limit: int = 50, only_shadow: bool = False) -> list[dict]:
+        with self._conn() as conn:
+            if only_shadow:
+                rows = conn.execute(
+                    "SELECT * FROM runtime_flows WHERE shadow = 1 ORDER BY observed_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM runtime_flows ORDER BY observed_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [
+            dict(r) | {"symmetric_cnsa2": bool(r["symmetric_cnsa2"]), "shadow": bool(r["shadow"])}
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------ Stage 3: PQC canary rollout runs
+    def record_canary_run(self, result: dict) -> dict:
+        cid = f"cnr-{uuid.uuid4().hex[:8]}"
+        ran_at = result.get("ran_at") or _now()
+        lat = result.get("latency") or {}
+        cs = result.get("certificate_sizing") or {}
+        with self._conn() as conn:
+            conn.execute(
+                """INSERT INTO canary_runs (id, ran_at, target, verdict, hybrid_ms, classical_ms,
+                   overhead_ms, chain_bytes, projected_mldsa_bytes, result_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    cid, ran_at, result.get("target", ""), result.get("verdict", "ROLLOUT_BLOCKED"),
+                    lat.get("hybrid_ms"), lat.get("classical_ms"), lat.get("overhead_ms"),
+                    int(cs.get("chain_der_bytes") or 0), int(cs.get("ml_dsa_65_projected_bytes") or 0),
+                    json.dumps(result),
+                ),
+            )
+        return {
+            "id": cid, "ran_at": ran_at, "target": result.get("target", ""),
+            "verdict": result.get("verdict", ""), "hybrid_ms": lat.get("hybrid_ms"),
+            "classical_ms": lat.get("classical_ms"), "overhead_ms": lat.get("overhead_ms"),
+            "chain_bytes": int(cs.get("chain_der_bytes") or 0),
+            "projected_mldsa_bytes": int(cs.get("ml_dsa_65_projected_bytes") or 0),
+        }
+
+    def list_canary_runs(self, limit: int = 25) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """SELECT id, ran_at, target, verdict, hybrid_ms, classical_ms, overhead_ms,
+                          chain_bytes, projected_mldsa_bytes
+                   FROM canary_runs ORDER BY ran_at DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]

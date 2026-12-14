@@ -289,6 +289,7 @@ DASHBOARD_HTML = """<!doctype html>
       <button class="tab-trigger" role="tab" onclick="showTab('cbom', this)">CBOM &amp; Repo</button>
       <button class="tab-trigger" role="tab" onclick="showTab('vendors', this)">Vendor Graph</button>
       <button class="tab-trigger" role="tab" onclick="showTab('governance', this)">Governance &amp; Proofs</button>
+      <button class="tab-trigger" role="tab" onclick="showTab('runtime', this)">Runtime &amp; Rollout</button>
     </div>
   </div>
 
@@ -498,10 +499,101 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
     </div>
   </section>
+
+  <!-- TAB 6: RUNTIME AGILITY, SHADOW SENSOR & CANARY ROLLOUT -->
+  <section id="tab-runtime" class="tab-panel">
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">PQC Canary Rollout &amp; Interop Matrix</h2>
+          <p class="card-desc">Verify hybrid ML-KEM preference, MTU middlebox safety, legacy X25519 fallback, and projected ML-DSA-65 cert wire bytes before production rollout.</p>
+        </div>
+      </div>
+      <div class="card-content">
+        <div class="form-grid" style="grid-template-columns: 1fr auto">
+          <div class="field">
+            <label class="label" for="canary-target">Canary target host</label>
+            <input id="canary-target" class="input mono" type="text" placeholder="api.example.com" value="cloudflare.com" onkeydown="if(event.key==='Enter')runCanary()" />
+          </div>
+          <button id="canary-btn" class="btn btn-primary" onclick="runCanary()">Run Canary Matrix</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px">
+          <span style="font-size:12px;color:var(--muted-foreground)">Try:</span>
+          <button class="btn btn-outline btn-sm" onclick="quickCanary('cloudflare.com')">cloudflare.com</button>
+          <button class="btn btn-outline btn-sm" onclick="quickCanary('github.com')">github.com</button>
+        </div>
+        <div id="canary-error"></div>
+        <div id="canary-result" style="margin-top:14px"></div>
+        <div id="canary-history" style="margin-top:14px"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Passive Runtime Shadow-Crypto Flows</h2>
+          <p class="card-desc">Correlates live K8s/VPC TLS handshake telemetry against scanned repos &amp; monitored endpoints to uncover shadow cryptography.</p>
+        </div>
+        <div class="row-actions">
+          <button id="flow-filter-all" class="btn btn-primary btn-sm" onclick="loadRuntimeFlows(false)">All Flows</button>
+          <button id="flow-filter-shadow" class="btn btn-outline btn-sm" onclick="loadRuntimeFlows(true)">Shadow Only</button>
+          <button id="flow-demo-btn" class="btn btn-outline btn-sm" onclick="ingestSampleFlows()">Ingest Sample K8s Telemetry</button>
+        </div>
+      </div>
+      <div class="card-content">
+        <div id="flow-kpis" class="kpi-grid"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Workload</th><th>Destination</th><th>Inventory</th><th>TLS / Negotiated Group</th><th>Cipher</th><th>PQC Status</th></tr></thead>
+            <tbody id="flow-tbody"><tr><td colspan="6" style="text-align:center;color:var(--muted-foreground);padding:20px">No runtime TLS flows ingested yet. Deploy the K8s shadow sensor DaemonSet or click &ldquo;Ingest Sample K8s Telemetry&rdquo;.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Managed Crypto-Agility &amp; Zero-Downtime Re-Encryption</h2>
+          <p class="card-desc">Policy-driven hybrid encryption (<code>X25519 + ML-KEM + AES-256-GCM</code>). Rotate keys or upgrade <code>ML-KEM-768 → ML-KEM-1024</code> without downtime.</p>
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="loadAgility()">Refresh</button>
+      </div>
+      <div class="card-content">
+        <div id="agility-msg"></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Policy</th><th>KEM Algorithm</th><th>Mode</th><th>Active Key ID</th><th>Keyring</th><th>Actions</th></tr></thead>
+            <tbody id="agility-tbody"><tr><td colspan="6" style="text-align:center;color:var(--muted-foreground);padding:20px">Loading policies…</td></tr></tbody>
+          </table>
+        </div>
+
+        <div class="section-label">Zero-Downtime Rotation &amp; Batch Re-Encryption Lab</div>
+        <div class="form-2col">
+          <div class="field">
+            <label class="label" for="ag-policy">Target policy</label>
+            <select id="ag-policy" class="select"></select>
+          </div>
+          <div class="field">
+            <label class="label" for="ag-plain">Sample record payload</label>
+            <input id="ag-plain" class="input mono" value="customer_ssn=123-45-6789;plan=enterprise" />
+          </div>
+        </div>
+        <div class="row-actions" style="margin-top:10px">
+          <button class="btn btn-primary btn-sm" onclick="demoEncrypt()">1. Encrypt Record</button>
+          <button class="btn btn-outline btn-sm" onclick="demoRotateSelected()">2. Rotate Policy Key</button>
+          <button class="btn btn-outline btn-sm" onclick="demoReencryptBatch()">3. Re-Encrypt Stale Envelopes (<span id="ag-env-count">0</span>)</button>
+        </div>
+        <div id="ag-lab-out" style="margin-top:12px"></div>
+        <div id="ag-jobs-out" style="margin-top:14px"></div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <script>
 let lastCbom = null, lastSarif = null, lastLedger = null, activePrioFilter = 'ALL', searchQuery = '', vendorsOnlyRef = false;
+let flowsOnlyShadow = false, demoEnvelopes = [];
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
@@ -524,6 +616,7 @@ function showTab(name, btn) {
   if (name === 'compliance') loadCompliance();
   if (name === 'vendors') loadVendors(vendorsOnlyRef);
   if (name === 'governance') { loadWaivers(); loadAttestations(); }
+  if (name === 'runtime') { loadCanaryHistory(); loadRuntimeFlows(flowsOnlyShadow); loadAgility(); }
 }
 
 function quickProbe(target) {
@@ -936,6 +1029,228 @@ async function runVerify() {
   out.innerHTML = `<div class="alert ${d.valid ? 'alert-ok' : 'alert-err'}" style="margin-top:0;font-weight:600">
     ${d.valid ? `Valid ${esc(d.signature_alg)} signature (${esc(d.artifacts_checked)} artifacts verified).` : 'Failed: ' + esc((d.problems || []).join('; '))}
   </div>`;
+}
+
+// ------------------------------------------------------------------ STAGE 3: RUNTIME & ROLLOUT
+function canaryVerdictBadge(v) {
+  const cls = v === 'ROLLOUT_GO' ? 'badge-ok' : v === 'ROLLOUT_CAUTION' ? 'badge-warn' : 'badge-err';
+  return `<span class="badge badge-mono ${cls}">${esc(v)}</span>`;
+}
+function flowStatusBadge(st) {
+  const cls = st === 'PQC_HYBRID' ? 'badge-ok' : st === 'DEPRECATED_DRAFT' ? 'badge-warn' : st === 'TLS12_LEGACY' ? 'badge-err' : 'badge-high';
+  return `<span class="badge badge-mono ${cls}">${esc(st)}</span>`;
+}
+
+function quickCanary(target) {
+  document.getElementById('canary-target').value = target;
+  runCanary();
+}
+
+async function runCanary() {
+  const btn = document.getElementById('canary-btn'), err = document.getElementById('canary-error'), out = document.getElementById('canary-result');
+  err.innerHTML = ''; out.innerHTML = ''; btn.disabled = true; btn.textContent = 'Running 6-profile matrix…';
+  try {
+    const r = await fetch('/api/v1/canary/run', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ target: document.getElementById('canary-target').value }),
+    });
+    const d = await r.json();
+    if (!r.ok) { err.innerHTML = `<div class="alert alert-err">${esc(d.error || 'Canary failed')}</div>`; return; }
+    const c = d.canary, lat = c.latency || {}, cs = c.certificate_sizing || {};
+    const bannerCls = c.verdict === 'ROLLOUT_GO' ? 'alert-ok' : c.verdict === 'ROLLOUT_BLOCKED' ? 'alert-err' : '';
+    const ovStr = lat.overhead_ms != null ? `${lat.overhead_ms >= 0 ? '+' : ''}${lat.overhead_ms} ms` : 'n/a';
+    const warnHtml = (c.warnings || []).filter(w => w !== c.summary).map(w => `<div class="alert" style="margin-top:8px">${esc(w)}</div>`).join('');
+    const rows = (c.profiles || []).map(p => {
+      const st = p.timeout ? '<span class="badge badge-err">MTU Timeout</span>'
+        : p.unsupported_locally ? '<span class="badge">Local N/A</span>'
+        : p.connected ? (p.profile === 'deprecated_draft' ? '<span class="badge badge-warn">Accepted (Draft)</span>' : '<span class="badge badge-ok">OK</span>')
+        : (p.profile === 'deprecated_draft' ? '<span class="badge badge-ok">Rejected</span>' : '<span class="badge badge-high">Unsupported</span>');
+      return `<tr>
+        <td><div style="font-weight:500">${esc(p.profile)}</div><div class="cell-muted">${esc(p.label)}</div></td>
+        <td class="nowrap"><code>${esc(p.group_offered)}</code></td>
+        <td class="nowrap"><code>${esc(p.negotiated_group)}</code></td>
+        <td class="nowrap"><code>${esc(p.cipher)}</code></td>
+        <td class="nowrap">${p.latency_ms != null ? esc(p.latency_ms) + ' ms' : '—'}</td>
+        <td class="nowrap">${st}</td>
+      </tr>`;
+    }).join('');
+    out.innerHTML = `
+      <div class="alert ${bannerCls}" style="margin-top:0;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div><strong>${esc(c.target)}</strong> — ${esc(c.summary)}</div>
+        ${canaryVerdictBadge(c.verdict)}
+      </div>
+      ${warnHtml}
+      <div class="kpi-grid" style="margin-top:14px">
+        <div class="kpi"><div class="kpi-label">Rollout Decision</div><div class="kpi-val" style="font-size:18px;margin-top:8px">${esc(c.verdict)}</div><div class="kpi-sub">Legacy X25519 fallback: ${c.legacy_fallback_ok ? 'OK' : 'FAIL'}</div></div>
+        <div class="kpi"><div class="kpi-label">Hybrid Overhead</div><div class="kpi-val">${esc(ovStr)}</div><div class="kpi-sub">Hybrid ${esc(lat.hybrid_ms ?? 'n/a')}ms vs X25519 ${esc(lat.classical_ms ?? 'n/a')}ms</div></div>
+        <div class="kpi"><div class="kpi-label">Current Cert Chain</div><div class="kpi-val">${esc(cs.chain_der_bytes || 0)} B</div><div class="kpi-sub">${esc(cs.cert_count || 0)} certificates presented</div></div>
+        <div class="kpi"><div class="kpi-label">Projected ML-DSA-65</div><div class="kpi-val">${esc(cs.ml_dsa_65_projected_bytes || 0)} B</div><div class="kpi-sub">Buffer risk: ${esc(cs.middlebox_size_risk || 'unknown')}</div></div>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>Profile</th><th>Offered</th><th>Negotiated</th><th>Cipher</th><th>Latency</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    loadCanaryHistory();
+  } catch (e) { err.innerHTML = `<div class="alert alert-err">${esc(e.message)}</div>`; }
+  finally { btn.disabled = false; btn.textContent = 'Run Canary Matrix'; }
+}
+
+async function loadCanaryHistory() {
+  try {
+    const d = await (await fetch('/api/v1/canary')).json();
+    const runs = d.runs || [];
+    if (!runs.length) { document.getElementById('canary-history').innerHTML = ''; return; }
+    document.getElementById('canary-history').innerHTML = `<div class="section-label">Recent Canary Runs (${runs.length})</div>
+      <div class="table-wrap"><table><thead><tr><th>Target</th><th>Verdict</th><th>Hybrid ms</th><th>Overhead</th><th>ML-DSA-65 Est.</th><th>Ran At</th></tr></thead><tbody>`
+      + runs.slice(0, 6).map(r => `<tr>
+        <td class="nowrap"><code>${esc(r.target)}</code></td>
+        <td class="nowrap">${canaryVerdictBadge(r.verdict)}</td>
+        <td class="nowrap">${r.hybrid_ms != null ? esc(r.hybrid_ms) + ' ms' : '—'}</td>
+        <td class="nowrap">${r.overhead_ms != null ? (r.overhead_ms >= 0 ? '+' : '') + esc(r.overhead_ms) + ' ms' : '—'}</td>
+        <td class="nowrap">${esc(r.projected_mldsa_bytes)} B</td>
+        <td class="nowrap cell-muted">${esc(r.ran_at.slice(0,19).replace('T',' '))}Z</td>
+      </tr>`).join('') + '</tbody></table></div>';
+  } catch {}
+}
+
+async function loadRuntimeFlows(onlyShadow) {
+  flowsOnlyShadow = onlyShadow;
+  document.getElementById('flow-filter-all').className = `btn ${onlyShadow ? 'btn-outline' : 'btn-primary'} btn-sm`;
+  document.getElementById('flow-filter-shadow').className = `btn ${onlyShadow ? 'btn-primary' : 'btn-outline'} btn-sm`;
+  try {
+    const d = await (await fetch(`/api/v1/runtime/flows?only_shadow=${onlyShadow ? 'true' : 'false'}`)).json();
+    const s = d.summary || {total:0, shadow:0, pqc_hybrid:0, classical_hndl:0, deprecated_draft:0, tls12_legacy:0};
+    const vuln = (s.classical_hndl || 0) + (s.deprecated_draft || 0) + (s.tls12_legacy || 0);
+    document.getElementById('flow-kpis').innerHTML = `
+      <div class="kpi"><div class="kpi-label">Observed Flows</div><div class="kpi-val">${esc(s.total)}</div><div class="kpi-sub">Passive TLS handshakes</div></div>
+      <div class="kpi"><div class="kpi-label">Shadow Crypto</div><div class="kpi-val">${esc(s.shadow)}</div><div class="kpi-sub">Unlisted in scanned repos</div></div>
+      <div class="kpi"><div class="kpi-label">PQC Hybrid</div><div class="kpi-val">${esc(s.pqc_hybrid)}</div><div class="kpi-sub">FIPS 203 ML-KEM active</div></div>
+      <div class="kpi"><div class="kpi-label">Quantum-Vulnerable</div><div class="kpi-val">${esc(vuln)}</div><div class="kpi-sub">${esc(s.deprecated_draft)} draft · ${esc(s.tls12_legacy)} TLS 1.2</div></div>`;
+    const tbody = document.getElementById('flow-tbody');
+    const flows = d.flows || [];
+    tbody.innerHTML = flows.length ? flows.map(f => `<tr>
+      <td class="nowrap"><code>${esc(f.src_workload)}</code></td>
+      <td class="nowrap"><code>${esc(f.dst_host)}:${esc(f.dst_port)}</code></td>
+      <td class="nowrap">${f.shadow ? '<span class="badge badge-err">Shadow</span>' : '<span class="badge badge-ok">Tracked</span>'}</td>
+      <td class="nowrap"><code>${esc(f.tls_version)}</code> · <code>${esc(f.negotiated_group)}</code></td>
+      <td class="nowrap"><code>${esc(f.cipher)}</code></td>
+      <td class="nowrap">${flowStatusBadge(f.pqc_status)}</td>
+    </tr>`).join('') : '<tr><td colspan="6" style="text-align:center;color:var(--muted-foreground);padding:20px">No matching runtime flows.</td></tr>';
+  } catch {}
+}
+
+async function ingestSampleFlows() {
+  const btn = document.getElementById('flow-demo-btn');
+  btn.disabled = true; btn.textContent = 'Ingesting…';
+  try {
+    await fetch('/api/v1/runtime/flows', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ flows: [
+        { src_workload: 'checkout-api/pod-7f9b', dst_host: 'cloudflare.com', dst_port: 443, tls_version: 'TLSv1.3', negotiated_group: 'X25519MLKEM768', cipher: 'TLS_AES_256_GCM_SHA384' },
+        { src_workload: 'billing-worker/pod-2c4a', dst_host: 'legacy-erp.partner-shadow.example', dst_port: 443, tls_version: 'TLSv1.2', negotiated_group: 'secp256r1', cipher: 'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256' },
+        { src_workload: 'ml-pipeline/pod-9d1e', dst_host: 'untracked-vector-db.internal.example', dst_port: 443, tls_version: 'TLSv1.3', negotiated_group: 'X25519Kyber768Draft00', cipher: 'TLS_AES_128_GCM_SHA256' },
+        { src_workload: 'auth-proxy/pod-5a3c', dst_host: 'api.stripe.com', dst_port: 443, tls_version: 'TLSv1.3', negotiated_group: 'X25519', cipher: 'TLS_AES_256_GCM_SHA384' },
+      ]}),
+    });
+    loadRuntimeFlows(flowsOnlyShadow);
+  } finally { btn.disabled = false; btn.textContent = 'Ingest Sample K8s Telemetry'; }
+}
+
+async function loadAgility() {
+  try {
+    const d = await (await fetch('/api/v1/agility/policies')).json();
+    const policies = d.policies || [];
+    const tbody = document.getElementById('agility-tbody');
+    tbody.innerHTML = policies.map(p => `<tr>
+      <td><div style="font-weight:500"><code>${esc(p.name)}</code></div><div class="cell-muted">${esc(p.description)}</div></td>
+      <td class="nowrap"><span class="badge badge-mono badge-ok">${esc(p.kem_alg)}</span></td>
+      <td class="nowrap">${p.hybrid_mode ? '<span class="badge badge-info">Hybrid X25519</span>' : '<span class="badge">Pure PQC</span>'}</td>
+      <td class="nowrap"><code>${esc(p.active_key_id)}</code><div class="cell-muted">v${esc(p.version)} · rot ${esc(p.rotation_days)}d</div></td>
+      <td class="nowrap">${esc(p.key_count)} active/retained</td>
+      <td class="nowrap"><div class="row-actions">
+        <button class="btn btn-outline btn-sm" onclick="rotatePolicy('${esc(p.name)}', null)">Rotate Key</button>
+        ${p.kem_alg !== 'ML-KEM-1024' ? `<button class="btn btn-outline btn-sm" onclick="rotatePolicy('${esc(p.name)}', 'ML-KEM-1024')">Upgrade ML-KEM-1024</button>` : ''}
+      </div></td>
+    </tr>`).join('');
+    const sel = document.getElementById('ag-policy');
+    const prev = sel.value;
+    sel.innerHTML = policies.map(p => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.kem_alg)})</option>`).join('');
+    if (prev && policies.some(p => p.name === prev)) sel.value = prev;
+
+    const jobs = d.reencrypt_jobs || [];
+    document.getElementById('ag-jobs-out').innerHTML = jobs.length ? `<div class="section-label">Zero-Downtime Re-Encryption Audit Log (${jobs.length})</div>
+      <div class="table-wrap"><table><thead><tr><th>Job ID</th><th>Policy</th><th>Target Key / Alg</th><th>Upgraded</th><th>Already Current</th><th>Failed</th><th>Timestamp</th></tr></thead><tbody>`
+      + jobs.slice(0, 6).map(j => `<tr>
+        <td class="nowrap"><code>${esc(j.id)}</code></td>
+        <td class="nowrap"><code>${esc(j.policy_name)}</code></td>
+        <td class="nowrap"><code>${esc(j.target_key_id)}</code> <span class="badge badge-mono">${esc(j.target_alg)}</span></td>
+        <td class="nowrap"><span class="badge badge-ok">${esc(j.upgraded)}</span></td>
+        <td class="nowrap">${esc(j.already_current)}</td>
+        <td class="nowrap">${esc(j.failed)}</td>
+        <td class="nowrap cell-muted">${esc(j.created_at.slice(0,19).replace('T',' '))}Z</td>
+      </tr>`).join('') + '</tbody></table></div>' : '';
+  } catch {}
+}
+
+async function rotatePolicy(name, newKem) {
+  const msg = document.getElementById('agility-msg');
+  const body = newKem ? { kem_alg: newKem } : {};
+  const r = await fetch(`/api/v1/agility/policies/${encodeURIComponent(name)}/rotate`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  });
+  const d = await r.json();
+  if (!r.ok) { msg.innerHTML = `<div class="alert alert-err" style="margin-bottom:12px">${esc(d.error)}</div>`; return; }
+  msg.innerHTML = `<div class="alert alert-ok" style="margin-bottom:12px">Atomically rotated <code>${esc(d.policy.name)}</code> to <code>${esc(d.policy.active_key_id)}</code> (${esc(d.policy.kem_alg)}). Previous ${esc(d.policy.key_count - 1)} key(s) remain decryptable with zero downtime.</div>`;
+  loadAgility();
+  renderDemoEnvelopes();
+}
+
+async function demoEncrypt() {
+  const policy = document.getElementById('ag-policy').value;
+  const plaintext = document.getElementById('ag-plain').value;
+  const r = await fetch('/api/v1/agility/encrypt', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ policy, plaintext }),
+  });
+  const d = await r.json();
+  if (!r.ok) { document.getElementById('agility-msg').innerHTML = `<div class="alert alert-err" style="margin-bottom:12px">${esc(d.error)}</div>`; return; }
+  demoEnvelopes.push({ policy, envelope: d.envelope, envelope_json: d.envelope_json });
+  renderDemoEnvelopes();
+}
+
+async function demoRotateSelected() {
+  const policy = document.getElementById('ag-policy').value;
+  await rotatePolicy(policy, null);
+}
+
+async function demoReencryptBatch() {
+  const policy = document.getElementById('ag-policy').value;
+  const mine = demoEnvelopes.filter(x => x.policy === policy);
+  if (!mine.length) {
+    document.getElementById('agility-msg').innerHTML = '<div class="alert" style="margin-bottom:12px">Encrypt at least one record under this policy first.</div>';
+    return;
+  }
+  const r = await fetch('/api/v1/agility/reencrypt-batch', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ policy, envelopes: mine.map(x => x.envelope_json) }),
+  });
+  const d = await r.json();
+  if (!r.ok) { document.getElementById('agility-msg').innerHTML = `<div class="alert alert-err" style="margin-bottom:12px">${esc(d.error)}</div>`; return; }
+  let i = 0;
+  demoEnvelopes = demoEnvelopes.map(item => item.policy === policy ? { policy, envelope: d.envelopes[i], envelope_json: d.envelopes_json[i++] } : item);
+  document.getElementById('agility-msg').innerHTML = `<div class="alert alert-ok" style="margin-bottom:12px">Batch re-encryption <code>${esc(d.job.id)}</code> complete: <strong>${esc(d.job.upgraded)}</strong> upgraded to <code>${esc(d.job.target_key_id)}</code>, ${esc(d.job.already_current)} already current, ${esc(d.job.failed)} failed.</div>`;
+  loadAgility();
+  renderDemoEnvelopes();
+}
+
+function renderDemoEnvelopes() {
+  document.getElementById('ag-env-count').textContent = demoEnvelopes.length;
+  const out = document.getElementById('ag-lab-out');
+  if (!demoEnvelopes.length) { out.innerHTML = ''; return; }
+  out.innerHTML = `<div class="table-wrap"><table><thead><tr><th>#</th><th>Policy</th><th>Key ID</th><th>Algorithm</th><th>Ciphertext Bytes</th></tr></thead><tbody>`
+    + demoEnvelopes.map((x, idx) => `<tr>
+      <td class="nowrap">${idx + 1}</td>
+      <td class="nowrap"><code>${esc(x.policy)}</code></td>
+      <td class="nowrap"><code>${esc(x.envelope.key_id)}</code></td>
+      <td class="nowrap"><span class="badge badge-mono badge-ok">${esc(x.envelope.alg)}</span></td>
+      <td class="nowrap">${esc(x.envelope_json.length)} B</td>
+    </tr>`).join('') + '</tbody></table></div>';
 }
 
 checkHealth();
