@@ -304,10 +304,12 @@ DASHBOARD_HTML = """<!doctype html>
           <p class="card-desc">Live control evaluation across repository CBOMs, monitored endpoints, third-party vendors, and approved waivers.</p>
         </div>
         <div class="row-actions">
-          <input id="att-org" class="input" style="width:170px;height:30px;font-size:12px" placeholder="Organization name" value="Acme Corp" />
-          <button id="att-btn" class="btn btn-primary btn-sm" onclick="issueAttestation()">Sign Quarterly Attestation</button>
+          <input id="att-org" class="input" style="width:150px;height:30px;font-size:12px" placeholder="Organization" value="Acme Corp" />
+          <button id="att-btn" class="btn btn-primary btn-sm" onclick="issueAttestation()">Sign Attestation</button>
           <button id="drift-btn" class="btn btn-outline btn-sm" onclick="runDriftCheck()">Run Drift Check</button>
-          <button class="btn btn-outline btn-sm" onclick="downloadBoardReport()">Board Report (.md)</button>
+          <button class="btn btn-outline btn-sm" onclick="downloadEvidencePack()">Auditor Pack (.zip)</button>
+          <a class="btn btn-outline btn-sm" href="/trust" target="_blank" rel="noopener">Trust Center ↗</a>
+          <button class="btn btn-outline btn-sm" onclick="downloadBoardReport()">Board (.md)</button>
           <button class="btn btn-outline btn-sm" onclick="loadCompliance()">Refresh</button>
         </div>
       </div>
@@ -316,6 +318,34 @@ DASHBOARD_HTML = """<!doctype html>
         <div id="alerts-block"></div>
         <div id="fw-grid" class="fw-grid"></div>
         <div id="monitored-block"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Migration ROI, Budget &amp; Sprint Simulator</h2>
+          <p class="card-desc">Adjust the quantum horizon (CRQC year), team size, and day rate to model Mosca HNDL urgency and a 3-wave PQC migration budget.</p>
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="loadRoadmapSim()">Recalculate</button>
+      </div>
+      <div class="card-content">
+        <div class="form-grid" style="grid-template-columns:1fr 160px 140px">
+          <div class="field">
+            <label class="label" for="sim-crqc">Quantum Horizon (CRQC Year): <strong id="sim-crqc-lbl">2035</strong></label>
+            <input id="sim-crqc" type="range" min="2030" max="2038" value="2035" oninput="document.getElementById('sim-crqc-lbl').textContent=this.value;loadRoadmapSim()" />
+          </div>
+          <div class="field">
+            <label class="label" for="sim-rate">Eng Day Rate (USD)</label>
+            <input id="sim-rate" class="input mono" type="number" value="1200" min="200" max="10000" onchange="loadRoadmapSim()" />
+          </div>
+          <div class="field">
+            <label class="label" for="sim-team">Team Size</label>
+            <input id="sim-team" class="input mono" type="number" value="3" min="1" max="50" onchange="loadRoadmapSim()" />
+          </div>
+        </div>
+        <div id="sim-kpis" class="kpi-grid" style="margin-top:14px"></div>
+        <div id="sim-waves"></div>
       </div>
     </div>
   </section>
@@ -387,6 +417,45 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
     </div>
     <div id="cbom-result"></div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Binary, Container Image (OCI) &amp; Data-at-Rest Scanner</h2>
+          <p class="card-desc">Scan compiled artifacts where source code isn&rsquo;t available (<code>.tar</code> Docker save, <code>.jar</code>/<code>.war</code>/<code>.whl</code>, ELF/Mach-O/PE binaries, or <code>.sql</code>/<code>.tf</code> storage configs).</p>
+        </div>
+      </div>
+      <div class="card-content">
+        <div class="dropzone">
+          <div>
+            <div style="font-weight:500;font-size:13.5px">Select artifact (.tar, .jar, .whl, .so, .sql, .tf)</div>
+            <div style="font-size:12px;color:var(--muted-foreground)">Detects embedded OpenSSL &lt; 3.5, Go &lt; 1.24, RSA/ECDSA symbols, BouncyCastle &amp; pgcrypto/KMS HNDL risks</div>
+          </div>
+          <div class="row-actions">
+            <input id="artifact-file" type="file" />
+            <button id="artifact-btn" class="btn btn-primary btn-sm" onclick="runArtifactScan()">Scan Artifact</button>
+          </div>
+        </div>
+        <div id="artifact-out" style="margin-top:12px"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Zero-Touch GitHub Remediation PR Generator</h2>
+          <p class="card-desc">Computes Before &rarr; After compliance score lift and generates a sandbox-verified PR description (webhook receiver at <code>POST /api/v1/integrations/github/webhook</code>).</p>
+        </div>
+      </div>
+      <div class="card-content">
+        <div class="form-grid" style="grid-template-columns:1fr 160px auto">
+          <div class="field"><label class="label">GitHub Repository (owner/repo)</label><input id="gh-repo" class="input mono" value="acme-corp/payments-api" /></div>
+          <div class="field"><label class="label">Base Branch</label><input id="gh-base" class="input mono" value="main" /></div>
+          <button id="gh-pr-btn" class="btn btn-primary" onclick="previewGithubPr()">Preview PR Plan</button>
+        </div>
+        <div id="gh-pr-out" style="margin-top:12px"></div>
+      </div>
+    </div>
   </section>
 
   <!-- TAB 4: THIRD-PARTY VENDOR PQC GRAPH -->
@@ -599,6 +668,25 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="card">
       <div class="card-header">
         <div>
+          <h2 class="card-title">Live PQC PKI &amp; FIPS 204 ML-DSA Certificate Stress-Test Lab</h2>
+          <p class="card-desc">Generates a real OpenSSL 3.5 ML-DSA X.509 certificate chain and executes a live full-PQC TLS 1.3 handshake (<code>X25519MLKEM768</code> + <code>ML-DSA</code>) to test proxy/middlebox buffer limits.</p>
+        </div>
+      </div>
+      <div class="card-content">
+        <div class="form-grid" style="grid-template-columns:1fr 160px 120px auto">
+          <div class="field"><label class="label">Test Domain (SAN)</label><input id="pki-domain" class="input mono" value="pqc-lab.internal" /></div>
+          <div class="field"><label class="label">FIPS 204 Algorithm</label><select id="pki-alg" class="select"><option value="ML-DSA-65">ML-DSA-65 (L3)</option><option value="ML-DSA-44">ML-DSA-44 (L2)</option><option value="ML-DSA-87">ML-DSA-87 (L5 CNSA)</option></select></div>
+          <div class="field"><label class="label">Chain Depth</label><select id="pki-depth" class="select"><option value="3">3 (Root+Int+Leaf)</option><option value="2">2 (Root+Leaf)</option></select></div>
+          <button id="pki-btn" class="btn btn-primary" onclick="runPkiLab()">Run PKI Lab</button>
+        </div>
+        <div id="pki-error"></div>
+        <div id="pki-result" style="margin-top:14px"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
           <h2 class="card-title">Passive Runtime Shadow-Crypto Flows</h2>
           <p class="card-desc">Correlates live K8s/VPC TLS handshake telemetry against scanned repos &amp; monitored endpoints to uncover shadow cryptography.</p>
         </div>
@@ -796,6 +884,7 @@ async function loadCompliance() {
     }
     document.getElementById('monitored-block').innerHTML = monHtml;
     loadAlerts();
+    loadRoadmapSim();
   } catch (e) {
     document.getElementById('att-banner').innerHTML = `<div class="alert alert-err">${esc(e.message)}</div>`;
   }
@@ -820,6 +909,10 @@ async function issueAttestation() {
 function downloadBoardReport() {
   const org = encodeURIComponent(document.getElementById('att-org').value || 'Organization');
   window.location.href = `/api/v1/compliance/report?org=${org}`;
+}
+function downloadEvidencePack() {
+  const org = encodeURIComponent(document.getElementById('att-org').value || 'Organization');
+  window.location.href = `/api/v1/compliance/evidence-pack.zip?org=${org}`;
 }
 
 // ------------------------------------------------------------------ LIVE PROBE
@@ -1467,6 +1560,119 @@ async function addWebhook() {
 async function deleteWebhook(id) {
   await fetch(`/api/v1/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' });
   loadWebhooks();
+}
+
+// ------------------------------------------------------------------ STAGE 6: 10x BREAKTHROUGHS
+let lastPkiBundle = null;
+
+async function loadRoadmapSim() {
+  try {
+    const crqc = document.getElementById('sim-crqc')?.value || 2035;
+    const rate = document.getElementById('sim-rate')?.value || 1200;
+    const team = document.getElementById('sim-team')?.value || 3;
+    const d = await (await fetch(`/api/v1/roadmap/simulate?crqc_year=${crqc}&eng_day_rate=${rate}&team_size=${team}`)).json();
+    document.getElementById('sim-kpis').innerHTML = `
+      <div class="kpi"><div class="kpi-label">Mosca At Risk (${esc(d.assumptions.crqc_year)})</div><div class="kpi-val">${esc(d.mosca_at_risk_at_horizon)}</div><div class="kpi-sub">Active urgent assets</div></div>
+      <div class="kpi"><div class="kpi-label">Estimated Effort</div><div class="kpi-val">${esc(d.total_eng_days)} d</div><div class="kpi-sub">${esc(d.estimated_sprints)} sprints (${esc(d.estimated_weeks)} wks)</div></div>
+      <div class="kpi"><div class="kpi-label">Projected Budget</div><div class="kpi-val">$${Number(d.estimated_budget_usd).toLocaleString()}</div><div class="kpi-sub">@ $${esc(d.assumptions.eng_day_rate_usd)}/day · ${esc(d.assumptions.team_size)} engs</div></div>
+      <div class="kpi"><div class="kpi-label">Current &rarr; Target</div><div class="kpi-val">${esc(d.current_compliance_pct)}% &rarr; 100%</div><div class="kpi-sub">3-wave rollout trajectory</div></div>`;
+    document.getElementById('sim-waves').innerHTML = `<div class="table-wrap"><table><thead><tr><th>Wave</th><th>Window</th><th>Scope</th><th>Effort</th><th>Budget</th><th>Projected Score</th></tr></thead><tbody>`
+      + (d.waves || []).map(w => `<tr>
+        <td style="font-weight:500">${esc(w.name)}</td>
+        <td class="nowrap">${esc(w.window)}</td>
+        <td class="cell-muted" style="min-width:200px">${esc(w.scope)}</td>
+        <td class="nowrap">${esc(w.eng_days)} d</td>
+        <td class="nowrap">$${Number(w.budget_usd).toLocaleString()}</td>
+        <td class="nowrap"><span class="badge badge-ok">${esc(w.projected_score_pct)}%</span></td>
+      </tr>`).join('') + '</tbody></table></div>';
+  } catch {}
+}
+
+async function runPkiLab() {
+  const btn = document.getElementById('pki-btn'), err = document.getElementById('pki-error'), out = document.getElementById('pki-result');
+  err.innerHTML = ''; out.innerHTML = ''; btn.disabled = true; btn.textContent = 'Generating ML-DSA Chain…';
+  try {
+    const r = await fetch('/api/v1/pki/stress-test', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        domain: document.getElementById('pki-domain').value,
+        algorithm: document.getElementById('pki-alg').value,
+        chain_depth: parseInt(document.getElementById('pki-depth').value, 10),
+        run_live_handshake: true,
+      }),
+    });
+    const d = await r.json();
+    if (!r.ok) { err.innerHTML = `<div class="alert alert-err">${esc(d.error || 'PKI lab failed')}</div>`; return; }
+    lastPkiBundle = d.bundle;
+    const sz = d.sizing, hs = d.live_full_pqc_handshake;
+    const rows = (d.compatibility_matrix || []).map(c => {
+      const cls = c.status === 'READY' ? 'badge-ok' : c.status === 'HIGH_RISK' ? 'badge-err' : 'badge-warn';
+      return `<tr><td style="font-weight:500">${esc(c.component)}</td><td class="nowrap"><span class="badge badge-mono ${cls}">${esc(c.status)}</span></td><td class="cell-muted">${esc(c.note)}</td></tr>`;
+    }).join('');
+    out.innerHTML = `
+      <div class="alert ${hs.verified_chain ? 'alert-ok' : ''}" style="margin-top:0;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div><strong>Live Full-PQC TLS 1.3 Handshake:</strong> ${hs.verified_chain ? `VERIFIED (${esc(hs.negotiated_group)} + ${esc(hs.peer_sig_type)} + ${esc(hs.cipher)} in ${esc(hs.handshake_ms)} ms)` : 'Generated chain (live handshake skipped/failed)'}</div>
+        <button class="btn btn-outline btn-sm" onclick="downloadPkiPem()">Download Test PEM Chain</button>
+      </div>
+      <div class="kpi-grid" style="margin-top:14px">
+        <div class="kpi"><div class="kpi-label">Presented Wire Chain</div><div class="kpi-val">${esc(sz.presented_wire_bytes)} B</div><div class="kpi-sub">Leaf ${esc(sz.leaf_der_bytes)}B + Int ${esc(sz.intermediate_der_bytes)}B</div></div>
+        <div class="kpi"><div class="kpi-label">TCP / MTU Segments</div><div class="kpi-val">${esc(sz.mtu_1460_segments)} pkts</div><div class="kpi-sub">1460B MSS fragmentation</div></div>
+        <div class="kpi"><div class="kpi-label">16KB Buffer Risk</div><div class="kpi-val" style="text-transform:uppercase">${esc(sz.buffer_risk)}</div><div class="kpi-sub">${sz.exceeds_16kb_tls_record ? 'Exceeds 16KB TLS record' : 'Fits within 16KB record'}</div></div>
+        <div class="kpi"><div class="kpi-label">OpenSSL Chain Verify</div><div class="kpi-val">${d.chain_verified_openssl ? 'PASS' : 'FAIL'}</div><div class="kpi-sub">${esc(d.algorithm)} · depth ${esc(d.chain_depth)}</div></div>
+      </div>
+      <div class="table-wrap"><table><thead><tr><th>Infrastructure Component</th><th>Readiness</th><th>Engineering Guidance</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  } catch (e) { err.innerHTML = `<div class="alert alert-err">${esc(e.message)}</div>`; }
+  finally { btn.disabled = false; btn.textContent = 'Run PKI Lab'; }
+}
+
+function downloadPkiPem() {
+  if (!lastPkiBundle) return;
+  const full = [lastPkiBundle.leaf_pem, lastPkiBundle.intermediate_pem, lastPkiBundle.root_pem].filter(Boolean).join('\\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([full], {type: 'application/x-pem-file'}));
+  a.download = 'pqc-mldsa-test-chain.pem';
+  a.click();
+}
+
+async function runArtifactScan() {
+  const btn = document.getElementById('artifact-btn'), out = document.getElementById('artifact-out');
+  const file = document.getElementById('artifact-file').files[0];
+  if (!file) { out.innerHTML = '<div class="alert alert-err">Choose an artifact file first.</div>'; return; }
+  btn.disabled = true; btn.textContent = 'Scanning…';
+  try {
+    const fd = new FormData(); fd.append('file', file);
+    const r = await fetch('/api/v1/scan/artifact?save=true', { method: 'POST', body: fd });
+    const d = await r.json();
+    if (!r.ok) { out.innerHTML = `<div class="alert alert-err">${esc(d.error)}</div>`; return; }
+    const rows = (d.findings || []).map(f => `<tr>
+      <td class="nowrap"><code>${esc(f.algorithm)}</code></td>
+      <td class="nowrap"><code>${esc(f.location)}</code></td>
+      <td class="nowrap">${f.nist_quantum_level > 0 ? '<span class="badge badge-ok">Safe L'+esc(f.nist_quantum_level)+'</span>' : '<span class="badge badge-err">Level 0</span>'}</td>
+      <td class="cell-muted">${esc(f.remediation_hint)}</td>
+    </tr>`).join('') || '<tr><td colspan="4" class="cell-muted" style="text-align:center;padding:16px">No cryptographic symbols detected in artifact.</td></tr>';
+    out.innerHTML = `<div class="alert alert-ok" style="margin-top:0;margin-bottom:10px">Scanned <code>${esc(d.artifact)}</code> (${esc(d.artifact_kind)}, ${esc(d.bytes_scanned)} B): <strong>${esc(d.vulnerable_count)}</strong> vulnerable, ${esc(d.safe_count)} safe.</div>
+      <div class="table-wrap"><table><thead><tr><th>Algorithm</th><th>Location</th><th>NIST PQ</th><th>Remediation</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  } finally { btn.disabled = false; btn.textContent = 'Scan Artifact'; }
+}
+
+async function previewGithubPr() {
+  const btn = document.getElementById('gh-pr-btn'), out = document.getElementById('gh-pr-out');
+  btn.disabled = true; btn.textContent = 'Computing delta…';
+  try {
+    const r = await fetch('/api/v1/integrations/github/pr', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        repo: document.getElementById('gh-repo').value,
+        base_branch: document.getElementById('gh-base').value,
+        execute: false,
+      }),
+    });
+    const d = await r.json();
+    if (!r.ok) { out.innerHTML = `<div class="alert alert-err">${esc(d.error)}</div>`; return; }
+    const p = d.plan, dl = p.compliance_delta;
+    out.innerHTML = `<div class="alert alert-ok" style="margin-top:0"><strong>PR Preview (${esc(p.repo)} &larr; ${esc(p.head_branch)}):</strong> Compliance lifts from <strong>${esc(dl.overall_score_before_pct)}% &rarr; ${esc(dl.overall_score_after_pct)}%</strong> (+${esc(dl.score_delta_pct)}%).</div>
+      <pre>${esc(p.body_markdown)}</pre>`;
+  } finally { btn.disabled = false; btn.textContent = 'Preview PR Plan'; }
 }
 
 checkHealth();
