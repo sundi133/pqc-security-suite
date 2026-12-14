@@ -12,12 +12,15 @@ Tracks:
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from src.platform.vendors import SEED_VENDORS, match_vendor_for_host
@@ -220,6 +223,23 @@ CREATE TABLE IF NOT EXISTS alerts (
     target TEXT NOT NULL DEFAULT '',
     acknowledged INTEGER NOT NULL DEFAULT 0,
     delivered_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'operator',
+    password_hash TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
 );
 """
 
@@ -956,3 +976,140 @@ class PlatformStore:
                 return None
             row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
         return (dict(row) | {"acknowledged": bool(row["acknowledged"])}) if row else None
+
+    # ------------------------------------------------------------------ users & browser sessions (scrypt + hashed tokens)
+    @staticmethod
+    def _hash_password(password: str) -> str:
+        salt = secrets.token_bytes(16)
+        n, r, p = 16384, 8, 1
+        dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+        return f"scrypt${n}${r}${p}${salt.hex()}${dk.hex()}"
+
+    @staticmethod
+    def _verify_password(password: str, stored: str) -> bool:
+        try:
+            parts = stored.split("$")
+            if len(parts) != 6 or parts[0] != "scrypt":
+                return False
+            n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+            salt = bytes.fromhex(parts[4])
+            expected = bytes.fromhex(parts[5])
+            actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=len(expected))
+            return hmac.compare_digest(actual, expected)
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _public_user(row) -> dict:
+        d = dict(row)
+        d.pop("password_hash", None)
+        d["active"] = bool(d.get("active", 1))
+        return d
+
+    def user_count(self) -> int:
+        with self._conn() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def create_user(
+        self,
+        *,
+        email: str,
+        name: str,
+        password: str,
+        role: str | None = None,
+    ) -> dict:
+        clean_email = email.strip().lower()
+        clean_name = name.strip() or clean_email.split("@")[0]
+        if "@" not in clean_email or len(clean_email) < 5:
+            raise ValueError("Please provide a valid email address.")
+        if len(password or "") < 8:
+            raise ValueError("Password must be at least 8 characters long.")
+
+        default_role = os.environ.get("PQC_DEFAULT_SIGNUP_ROLE", "operator").strip().lower()
+        if default_role not in ("viewer", "operator", "approver", "admin"):
+            default_role = "operator"
+
+        pw_hash = self._hash_password(password)
+        uid = f"usr-{uuid.uuid4().hex[:10]}"
+        now = _now()
+
+        with self._conn() as conn:
+            existing_count = int(conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"])
+            # First account created on a fresh instance automatically bootstraps as admin
+            assigned_role = "admin" if existing_count == 0 else (role or default_role)
+            if assigned_role not in ("viewer", "operator", "approver", "admin"):
+                raise ValueError(f"Invalid role: {assigned_role!r}")
+            try:
+                conn.execute(
+                    """INSERT INTO users (id, created_at, email, name, role, password_hash, active)
+                       VALUES (?, ?, ?, ?, ?, ?, 1)""",
+                    (uid, now, clean_email[:180], clean_name[:120], assigned_role, pw_hash),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"An account with email {clean_email!r} already exists.") from exc
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        return self._public_user(row)
+
+    def verify_user_credentials(self, email: str, password: str) -> dict | None:
+        clean_email = email.strip().lower()
+        if not clean_email or not password:
+            return None
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM users WHERE email = ? AND active = 1", (clean_email,)).fetchone()
+        if not row:
+            return None
+        if not self._verify_password(password, row["password_hash"]):
+            return None
+        return self._public_user(row)
+
+    def list_users(self) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
+        return [self._public_user(r) for r in rows]
+
+    def update_user_role(self, user_id: str, role: str, active: bool | None = None) -> dict | None:
+        if role not in ("viewer", "operator", "approver", "admin"):
+            raise ValueError(f"Invalid role: {role!r}")
+        with self._conn() as conn:
+            if active is None:
+                cur = conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+            else:
+                cur = conn.execute("UPDATE users SET role = ?, active = ? WHERE id = ?", (role, 1 if active else 0, user_id))
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return self._public_user(row) if row else None
+
+    def create_session(self, user_id: str, ttl_hours: int = 72) -> str:
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+        now = datetime.now(timezone.utc)
+        exp = now + timedelta(hours=ttl_hours)
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                (token_hash, user_id, now.isoformat(), exp.isoformat()),
+            )
+        return raw_token
+
+    def get_session_user(self, raw_token: str) -> dict | None:
+        if not raw_token:
+            return None
+        token_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+        now = _now()
+        with self._conn() as conn:
+            row = conn.execute(
+                """SELECT u.* FROM sessions s
+                   INNER JOIN users u ON u.id = s.user_id
+                   WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1""",
+                (token_hash, now),
+            ).fetchone()
+        return self._public_user(row) if row else None
+
+    def delete_session(self, raw_token: str) -> None:
+        if not raw_token:
+            return
+        token_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+        with self._conn() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))

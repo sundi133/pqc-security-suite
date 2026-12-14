@@ -249,6 +249,27 @@ def _parse_rbac_keys() -> list[tuple[str, str, str]]:
     return entries
 
 
+SESSION_COOKIE = "pqc_session"
+TOKEN_COOKIE = "pqc_token"
+
+
+def signup_allowed() -> bool:
+    return os.environ.get("PQC_ALLOW_SIGNUP", "true").strip().lower() not in ("0", "false", "no")
+
+
+def auth_required(store=None) -> bool:
+    if auth_configured():
+        return True
+    if os.environ.get("PQC_AUTH_REQUIRED", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if store is not None:
+        try:
+            return store.user_count() > 0
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def _header_actor(request) -> tuple[str, str, str]:
     raw_type = request.headers.get("x-actor-type", "").strip().lower()
     raw_name = request.headers.get("x-actor-name", "").strip()
@@ -260,31 +281,22 @@ def _header_actor(request) -> tuple[str, str, str]:
     return "human", raw_name or ("web-user" if ch == "ui" else "api-user"), ch
 
 
-def authenticate_request(request) -> tuple[Principal | None, str | None]:
-    """Authenticate an incoming Starlette Request. Returns (Principal, error_message)."""
-    atype, aname, ach = _header_actor(request)
-    if not auth_configured():
-        return Principal(name=aname, role="admin", auth_mode="open", actor_type=atype, channel=ach), None
-
-    header = request.headers.get("authorization", "")
-    token = (
-        header.removeprefix("Bearer ").strip()
-        if header.startswith("Bearer ")
-        else request.headers.get("x-api-key", "").strip()
-    )
+def validate_raw_token(token: str, *, actor_type: str = "human", actor_name: str = "api-user",
+                       channel: str = "api", header_name: str = "") -> tuple[Principal | None, str | None]:
+    """Validate an RBAC API key, legacy PQC_WEB_API_KEY, or OIDC JWT."""
     if not token:
-        return None, "Unauthorized: provide a valid Bearer token or X-API-Key."
+        return None, "Missing token."
 
     # 1. Multi-role RBAC API keys
     for key_val, role, key_name in _parse_rbac_keys():
         if hmac.compare_digest(token, key_val):
-            eff_name = request.headers.get("x-actor-name", "").strip() or key_name
-            return Principal(name=eff_name, role=role, auth_mode="rbac_key", actor_type=atype, channel=ach), None
+            eff_name = header_name or key_name
+            return Principal(name=eff_name, role=role, auth_mode="rbac_key", actor_type=actor_type, channel=channel), None
 
     # 2. Legacy single admin API key
     legacy = os.environ.get("PQC_WEB_API_KEY", "").strip()
     if legacy and hmac.compare_digest(token, legacy):
-        return Principal(name=aname, role="admin", auth_mode="api_key", actor_type=atype, channel=ach), None
+        return Principal(name=actor_name, role="admin", auth_mode="api_key", actor_type=actor_type, channel=channel), None
 
     # 3. OIDC / JWT Bearer verification
     if os.environ.get("PQC_OIDC_JWKS_URL", "").strip() or os.environ.get("PQC_OIDC_PUBLIC_KEY_PEM", "").strip():
@@ -292,18 +304,72 @@ def authenticate_request(request) -> tuple[Principal | None, str | None]:
         if claims is not None:
             role = _map_oidc_role(claims)
             email = str(claims.get("email") or "")
-            sub = str(claims.get("preferred_username") or email or claims.get("sub") or aname)
+            sub = str(claims.get("preferred_username") or email or claims.get("sub") or actor_name)
             return Principal(
-                name=sub, role=role, auth_mode="oidc_jwt", actor_type=atype, channel=ach, email=email
+                name=sub, role=role, auth_mode="oidc_jwt", actor_type=actor_type, channel=channel, email=email
             ), None
         return None, f"Unauthorized OIDC token: {err}"
 
     return None, "Unauthorized: invalid credentials."
 
 
-def check_rbac(request, min_role: str = "viewer") -> tuple[Principal | None, tuple[dict, int] | None]:
+def authenticate_request(request, store=None) -> tuple[Principal | None, str | None]:
+    """Authenticate an incoming Starlette Request (session cookie, API key/RBAC key, or OIDC JWT)."""
+    atype, aname, ach = _header_actor(request)
+
+    # 1. Browser session cookie (email/password login)
+    if store is not None:
+        sess_tok = request.cookies.get(SESSION_COOKIE, "").strip()
+        if sess_tok:
+            user = store.get_session_user(sess_tok)
+            if user is not None:
+                return Principal(
+                    name=user["name"],
+                    role=user["role"],
+                    auth_mode="session",
+                    actor_type="human",
+                    channel="ui",
+                    email=user["email"],
+                ), None
+
+    # 2. Header Bearer / X-API-Key OR browser token cookie
+    header = request.headers.get("authorization", "")
+    token = (
+        header.removeprefix("Bearer ").strip()
+        if header.startswith("Bearer ")
+        else request.headers.get("x-api-key", "").strip()
+    )
+    from_cookie = False
+    if not token:
+        cookie_tok = request.cookies.get(TOKEN_COOKIE, "").strip()
+        if cookie_tok:
+            token = cookie_tok
+            from_cookie = True
+
+    if token:
+        p, err = validate_raw_token(
+            token,
+            actor_type="human" if from_cookie else atype,
+            actor_name=aname,
+            channel="ui" if from_cookie else ach,
+            header_name=request.headers.get("x-actor-name", "").strip(),
+        )
+        if p is not None:
+            return p, None
+        # Only fail immediately if auth is actually required (or explicit header was sent)
+        if not from_cookie or auth_required(store):
+            return None, err
+
+    # 3. Open local mode when no users exist and no auth env vars are configured
+    if not auth_required(store):
+        return Principal(name=aname, role="admin", auth_mode="open", actor_type=atype, channel=ach), None
+
+    return None, "Unauthorized: sign in at /login or provide a valid Bearer token / X-API-Key."
+
+
+def check_rbac(request, min_role: str = "viewer", store=None) -> tuple[Principal | None, tuple[dict, int] | None]:
     """Authenticate and verify minimum RBAC role. Returns (Principal, None) or (None, (error_body, status_code))."""
-    principal, err = authenticate_request(request)
+    principal, err = authenticate_request(request, store=store)
     if err or principal is None:
         return None, ({"error": err or "Unauthorized"}, 401)
     if not principal.has_role(min_role):
