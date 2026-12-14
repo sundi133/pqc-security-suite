@@ -140,9 +140,18 @@ CONFIG_RULES = [
        "external", 10, TLS_HINT, re.M | re.I),
     _r("nginx-no-tls13", r"^\s*ssl_protocols\s+(?![^;]*TLSv1\.3)([^;]+);", "TLS-protocols:{1}", "key-agree",
        "external", 10, "TLS 1.3 is required for hybrid ML-KEM key exchange; add TLSv1.3", re.M),
-    # Terraform / CloudFormation
+    # Terraform / CloudFormation (AWS, GCP, Azure, HashiCorp Vault)
     _r("tf-kms-spec", r"(?:customer_master_key_spec|key_spec|KeySpec)\"?\s*[=:]\s*\"?(RSA_\d+|ECC_\w+)",
        "AWS-KMS-{1}", "pke", "data_at_rest", 15, KMS_HINT),
+    _r("tf-gcp-kms-alg", r"algorithm\s*=\s*\"((?:RSA_SIGN|RSA_DECRYPT|EC_SIGN|EC_DECRYPT)_\w+)\"",
+       "GCP-KMS-{1}", "pke", "data_at_rest", 15,
+       "Rotate GCP KMS key to PQ_SIGN_ML_DSA_65 / PQ_SIGN_ML_DSA_87 or GOOGLE_SYMMETRIC_ENCRYPTION"),
+    _r("tf-azure-kv-key", r"key_type\s*=\s*\"(RSA|RSA-HSM|EC|EC-HSM)\"",
+       "Azure-KV-{1}", "pke", "data_at_rest", 15,
+       "Plan rotation of Azure Key Vault asymmetric key to PQC-capable HSM / AES-256"),
+    _r("tf-vault-transit", r"^\s*type\s*=\s*\"(rsa-\d+|ecdsa-p\d+|ed25519|aes128-gcm96)\"",
+       "Vault-{1}", "pke", "data_at_rest", 15,
+       "Rotate Vault Transit key to aes256-gcm96 or PQC plugin", re.M),
     _r("tf-tls-private-key", r"algorithm\s*=\s*\"(RSA|ECDSA|ED25519)\"", "{1}", "pke"),
     _r("aws-elb-policy-no-pq", r"(?:ssl_policy|SslPolicy)\"?\s*[=:]\s*\"?(ELBSecurityPolicy-(?![^\"\s]*PQ)[\w-]+)",
        "AWS-ELB-{1}", "key-agree", "external", 10,
@@ -203,7 +212,8 @@ def scan_python_pq(text: str, rel_path: str) -> list[CryptoFinding]:
     return scan_text(text, rel_path, PQ_RULES_PY, "python")
 
 
-CERT_EXTS = {".pem", ".crt", ".cer", ".der", ".key", ".p8"}
+CERT_EXTS = {".pem", ".crt", ".cer", ".der", ".key", ".p8", ".p12", ".pfx", ".pub"}
+SSH_KEY_FILENAMES = {"authorized_keys", "id_rsa", "id_ecdsa", "id_ed25519", "id_dsa"}
 CONFIG_FILENAMES = {"nginx.conf", "openssl.cnf", "haproxy.cfg", "httpd.conf", "ssl.conf", "sshd_config", "ssh_config",
                     "java.security"}
 
@@ -213,7 +223,7 @@ def classify(path: Path) -> str | None:
     suffix = path.suffix.lower()
     if suffix == ".py":
         return "python"
-    if suffix in CERT_EXTS:
+    if suffix in CERT_EXTS or path.name in SSH_KEY_FILENAMES:
         return "certificate"
     if path.name in CONFIG_FILENAMES:
         return "config"
@@ -262,6 +272,61 @@ def _key_family(key) -> tuple[str, str] | None:
 
 
 _PEM_HEADER = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
+_SSH_PUB_LINE = re.compile(r"^(?:[^#\s]+\s+)?(ssh-rsa|ssh-dss|ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{20,}", re.M)
+
+
+def _scan_pkcs12(data: bytes, rel_path: str) -> list[CryptoFinding]:
+    from cryptography.hazmat.primitives.serialization import pkcs12
+    from src.cbom.semantic import _pq_level
+    from src.redteam.tls_probe import PQ_SIG_OIDS
+
+    try:
+        key, cert, _ = pkcs12.load_key_and_certificates(data, password=None)
+    except Exception:  # noqa: BLE001 - password-protected PKCS#12 still inventoried for review
+        return [CryptoFinding(
+            source="certificate", location=rel_path, algorithm="PKCS12-Keystore", primitive="pke",
+            nist_quantum_level=0, exposure="internal", data_ttl_years=5,
+            remediation_hint="Password-protected PKCS#12 keystore in repo: inspect key algorithm and plan ML-DSA rotation",
+            detector="pkcs12-parser", evidence="encrypted PKCS#12 keystore (password required)",
+        )]
+    findings: list[CryptoFinding] = []
+    if cert is not None:
+        oid = cert.public_key_algorithm_oid.dotted_string
+        pq_alg = PQ_SIG_OIDS.get(oid)
+        if pq_alg:
+            sig_pq = cert.signature_algorithm_oid.dotted_string in PQ_SIG_OIDS
+            lvl = _pq_level(pq_alg) if sig_pq else 0
+            findings.append(CryptoFinding(
+                source="certificate", location=rel_path, algorithm=pq_alg, primitive="signature",
+                nist_quantum_level=lvl, exposure="internal", data_ttl_years=5,
+                remediation_hint=PQ_DONE if lvl > 0 else "Migrate issuer CA to ML-DSA",
+                detector="pkcs12-parser", evidence=f"PKCS#12 cert subject={cert.subject.rfc4514_string()[:80]}",
+            ))
+        else:
+            fam = _key_family(cert.public_key()) or (_key_family(key) if key is not None else None)
+            if fam:
+                findings.append(CryptoFinding(
+                    source="certificate", location=rel_path, algorithm=fam[0], primitive=fam[1],
+                    nist_quantum_level=0, exposure="internal", data_ttl_years=5,
+                    remediation_hint="Re-issue PKCS#12 keystore with ML-DSA/composite cert and remove keystores from source control",
+                    detector="pkcs12-parser", evidence=f"PKCS#12 cert subject={cert.subject.rfc4514_string()[:80]}",
+                ))
+    return findings
+
+
+def _scan_ssh_keys(data: bytes, rel_path: str) -> list[CryptoFinding]:
+    text = data.decode("utf-8", errors="replace")
+    findings: list[CryptoFinding] = []
+    for m in _SSH_PUB_LINE.finditer(text):
+        line_no = text.count("\n", 0, m.start()) + 1
+        ktype = m.group(1)
+        findings.append(CryptoFinding(
+            source="certificate", location=f"{rel_path}:{line_no}", algorithm=f"SSH-{ktype}", primitive="signature",
+            nist_quantum_level=0, exposure="internal", data_ttl_years=5,
+            remediation_hint="Classical SSH key: enable mlkem768x25519-sha256 KEX and track OpenSSH ML-DSA key support",
+            detector="ssh-key-parser", evidence=f"OpenSSH public key ({ktype})",
+        ))
+    return findings
 
 
 def scan_certificate_file(data: bytes, rel_path: str) -> list[CryptoFinding]:
@@ -269,6 +334,12 @@ def scan_certificate_file(data: bytes, rel_path: str) -> list[CryptoFinding]:
     from cryptography.hazmat.primitives.serialization import load_der_public_key, load_pem_private_key, load_pem_public_key
     from src.cbom.semantic import _pq_level
     from src.redteam.tls_probe import PQ_SIG_OIDS
+
+    lower_rel = rel_path.lower()
+    if lower_rel.endswith((".p12", ".pfx")):
+        return _scan_pkcs12(data, rel_path)
+    if lower_rel.endswith(".pub") or Path(rel_path).name == "authorized_keys":
+        return _scan_ssh_keys(data, rel_path)
 
     findings = []
     blocks = list(_PEM_HEADER.finditer(data))
@@ -301,6 +372,9 @@ def scan_certificate_file(data: bytes, rel_path: str) -> list[CryptoFinding]:
                 note = f"certificate subject={cert.subject.rfc4514_string()[:80]} expires={cert.not_valid_after_utc.date()}"
             elif label == "PUBLIC KEY":
                 family = _key_family(load_pem_public_key(blob))
+            elif label == "OPENSSH PRIVATE KEY":
+                family = ("SSH-PRIVATE-KEY", "signature")
+                note = "OPENSSH PRIVATE KEY committed to the repository (secret hygiene issue)"
             elif label in ("RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY", "PRIVATE KEY"):
                 family = _key_family(load_pem_private_key(blob, password=None))
                 note = f"{label} committed to the repository (secret hygiene issue)"

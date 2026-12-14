@@ -56,9 +56,28 @@ services:
       - ANTHROPIC_API_KEY
       - OPENROUTER_API_KEY
       - PQC_SIGNING_KEY=/keys/prover.key
+      - PQC_SIGNING_KEY_PASSPHRASE
     volumes:
       - ${TARGET_REPO:-./}:/scan:ro
       - ./audit-out:/out
       - ./keys:/keys
       - /var/run/docker.sock:/var/run/docker.sock
     profiles: ["tools"]
+
+  # Interactive Web Control Plane, Public Endpoint Checker & REST API:
+  #   TARGET_REPO=/path/to/repo docker compose --profile web up --build
+  # Open http://localhost:8080
+  web:
+    <<: *pqc-image
+    command: python -m src.web --host 0.0.0.0 --port 8080
+    ports:
+      - "${PQC_WEB_PORT:-8080}:8080"
+    environment:
+      - PQC_WEB_API_KEY
+      - PQC_WEB_ALLOW_PRIVATE
+      - PQC_WEB_ALLOWED_HOSTS
+      - PQC_WEB_SCAN_ROOT=/scan
+      - PQC_CRQC_YEAR
+    volumes:
+      - ${TARGET_REPO:-./}:/scan:ro
+    profiles: ["web"]

@@ -29,11 +29,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger", help="Also write the coverage ledger (what was / wasn't scanned, outbound hosts)")
     parser.add_argument("--sarif", help="Also write SARIF 2.1.0 (GitHub code scanning)")
     parser.add_argument("--baseline", help="Previous CBOM: only findings not in it count as new")
+    parser.add_argument("--policy", help="Optional .pqc.yaml policy/suppression file (auto-detected at repo root)")
     parser.add_argument("--fail-on", default="none", choices=["none", *PRIORITY_ORDER],
                         help="Exit 1 if (new) vulnerable findings at or above this priority exist")
     args = parser.parse_args(argv)
 
-    findings, ledger = scan_repository(args.repo_path)
+    findings, ledger = scan_repository(args.repo_path, policy_file=args.policy)
     cbom = build_cyclonedx_1_7_cbom(findings)
     text = json.dumps(cbom, indent=2)
     if args.ledger:

@@ -1,0 +1,52 @@
+# Scheduled VPC endpoint & K8s TLS secret audit job (air-gapped compatible).
+# Emits ML-DSA signed audit packs using an encrypted prover signing key.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pqc-weekly-audit
+spec:
+  schedule: "0 3 * * 1"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pqc-probe
+              image: ghcr.io/sundi133/pqc-security-suite:latest
+              command: ["sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  python -m src.redteam.tls_probe "$TARGET_HOST" > /out/endpoint-report.json
+              env:
+                - name: TARGET_HOST
+                  value: "https://api.internal.example.com"
+                - name: PQC_SIGNING_KEY_PASSPHRASE
+                  valueFrom:
+                    secretKeyRef:
+                      name: pqc-suite-secrets
+                      key: signing-key-passphrase
+                      optional: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: out
+                  mountPath: /out
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: out
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}

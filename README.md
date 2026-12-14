@@ -358,13 +358,24 @@ Exit code 1 means the gate failed; `::error file=…` lines annotate the PR.
 
 **8. Agentic audit**: see [Run an agentic audit at a customer site](#run-an-agentic-audit-at-a-customer-site).
 
+**9. Launch the Web Control Plane & Public Endpoint Checker** (interactive dashboard + REST API):
+
+```bash
+TARGET_REPO=/path/to/your/repo docker compose --profile web up --build
+# Open http://localhost:8080
+```
+
+REST API endpoints (`/api/v1/health`, `POST /api/v1/probe`, `POST /api/v1/scan`, `POST /api/v1/cbom/analyze`, `POST /api/v1/verify`) enforce SSRF private-IP protection by default (set `PQC_WEB_ALLOW_PRIVATE=true` inside a VPC, `PQC_WEB_ALLOWED_HOSTS` to restrict targets, and `PQC_WEB_API_KEY` to require Bearer / `X-API-Key` auth). Kubernetes VPC manifests live in `deploy/k8s/`.
+
 ## Configuration
 
-- `config/policy.yaml` selects the algorithms (e.g. switch to `ML-KEM-1024` / `ML-DSA-87`). The test suite exercises both parameter sets.
+- `config/policy.yaml` selects the algorithms (e.g. switch to `ML-KEM-1024`, `ML-DSA-87`, or `SLH-DSA-SHA2-128f`).
+- `.pqc.yaml` (see `.pqc.yaml.example`) sets per-path `data_ttl_overrides` for Mosca timelines and audited `suppressions` (by `fingerprint` or `path` with `reason`, `reviewer`, and `expires`). Suppressed findings remain in the CBOM and SARIF `suppressions` but do not fail `--fail-on`.
 - `PQC_SANDBOX_IMAGE` overrides the image the Surgeon sandbox uses (default `pqc-security-suite:latest`, the tag `docker compose` builds).
 - `PQC_PROVIDER`, `PQC_MODEL` set the default model provider and model for `python -m src.agents.swarm`.
-- `PQC_SIGNING_KEY` sets the default `--signing-key` path.
+- `PQC_SIGNING_KEY` sets the default `--signing-key` path; set `PQC_SIGNING_KEY_PASSPHRASE` to encrypt persistent ML-DSA signing keys at rest (`scrypt` + `AES-256-GCM`).
 - `PQC_CRQC_YEAR` (default `2035`, the NIST IR 8547 disallow date) is the quantum horizon used for Mosca timelines.
 - `PQC_LLM_BASE_URL`, `PQC_LLM_API_KEY` configure the `self-hosted` provider.
+- `PQC_WEB_API_KEY`, `PQC_WEB_ALLOW_PRIVATE`, `PQC_WEB_ALLOWED_HOSTS`, `PQC_WEB_SCAN_ROOT` configure the Web Control Plane (`python -m src.web`).
 
 CI (`.github/workflows/docker.yml`) builds and tests on both `linux/amd64` and `linux/arm64` on every push, every PR, and once a week to catch upstream breakage.

@@ -93,3 +93,114 @@ def scan_k8s_mtls_secrets(namespace: str = "default") -> list[CryptoFinding]:
                 )
             )
     return findings
+
+
+def scan_gcp_kms(project_id: str, location: str = "global") -> list[CryptoFinding]:
+    """Scan Google Cloud KMS key rings & crypto keys (supports ML-DSA / SLH-DSA / ML-KEM)."""
+    from google.cloud import kms  # optional dependency
+    from src.cbom.semantic import _pq_level
+
+    client = kms.KeyManagementServiceClient()
+    parent = f"projects/{project_id}/locations/{location}"
+    findings: list[CryptoFinding] = []
+    for ring in client.list_key_rings(request={"parent": parent}):
+        for key in client.list_crypto_keys(request={"parent": ring.name}):
+            tpl = getattr(key, "version_template", None)
+            alg_obj = getattr(tpl, "algorithm", None)
+            alg = getattr(alg_obj, "name", str(alg_obj or "UNKNOWN"))
+            alg_u = alg.upper()
+            if any(p in alg_u for p in ("ML_DSA", "SLH_DSA", "ML_KEM", "PQ_SIGN", "PQ_KEM")):
+                lvl = _pq_level(alg_u)
+                prim = "kem" if "KEM" in alg_u else "signature"
+                findings.append(CryptoFinding(
+                    source="gcp_kms", location=key.name, algorithm=alg, primitive=prim,
+                    nist_quantum_level=lvl, exposure="data_at_rest", data_ttl_years=15,
+                    remediation_hint="Quantum-safe (FIPS 203/204/205) in Cloud KMS",
+                ))
+            elif "GOOGLE_SYMMETRIC_ENCRYPTION" in alg_u or "AES_256" in alg_u:
+                findings.append(CryptoFinding(
+                    source="gcp_kms", location=key.name, algorithm="AES-256-GCM", primitive="ae",
+                    nist_quantum_level=5, exposure="data_at_rest", data_ttl_years=15,
+                    remediation_hint="Compliant with CNSA 2.0 256-bit symmetric standards",
+                ))
+            elif any(c in alg_u for c in ("RSA", "EC_SIGN", "EC_DECRYPT", "ECDH")):
+                prim = "signature" if "SIGN" in alg_u else ("key-agree" if "ECDH" in alg_u else "pke")
+                findings.append(CryptoFinding(
+                    source="gcp_kms", location=key.name, algorithm=f"GCP-KMS-{alg}", primitive=prim,
+                    nist_quantum_level=0, exposure="data_at_rest", data_ttl_years=15,
+                    remediation_hint="Migrate to GCP Cloud KMS PQ_SIGN_ML_DSA_65 / PQ_SIGN_ML_DSA_87 or symmetric AES-256",
+                ))
+    return findings
+
+
+def scan_azure_keyvault(vault_url: str, credential=None) -> list[CryptoFinding]:
+    """Scan Azure Key Vault / Managed HSM keys."""
+    from azure.keyvault.keys import KeyClient  # optional dependency
+
+    if credential is None:
+        from azure.identity import DefaultAzureCredential
+        credential = DefaultAzureCredential()
+    client = KeyClient(vault_url=vault_url, credential=credential)
+    findings: list[CryptoFinding] = []
+    for props in client.list_properties_of_keys():
+        if not props.enabled:
+            continue
+        key = client.get_key(props.name)
+        kty = str(getattr(key, "key_type", "") or "").upper()
+        if "RSA" in kty or "EC" in kty:
+            findings.append(CryptoFinding(
+                source="azure_kv", location=f"{vault_url.rstrip('/')}/keys/{props.name}",
+                algorithm=f"Azure-KV-{kty}", primitive="pke" if "RSA" in kty else "signature",
+                nist_quantum_level=0, exposure="data_at_rest", data_ttl_years=15,
+                remediation_hint="Plan rotation to PQC-capable Managed HSM / AES-256 symmetric wrapping",
+            ))
+        elif "OCT" in kty:
+            findings.append(CryptoFinding(
+                source="azure_kv", location=f"{vault_url.rstrip('/')}/keys/{props.name}",
+                algorithm="AES-256", primitive="ae", nist_quantum_level=5,
+                exposure="data_at_rest", data_ttl_years=15,
+                remediation_hint="Symmetric key in Azure Key Vault",
+            ))
+    return findings
+
+
+def scan_vault_transit(vault_addr: str, token: str, mount_point: str = "transit",
+                       timeout: float = 8.0) -> list[CryptoFinding]:
+    """Scan HashiCorp Vault Transit secrets engine keys via HTTP API (no extra dependencies)."""
+    import json
+    import urllib.request
+
+    base = vault_addr.rstrip("/")
+    mount = mount_point.strip("/")
+
+    def _req(path: str, method: str = "GET") -> dict:
+        req = urllib.request.Request(f"{base}/v1/{mount}/{path}", method=method, headers={"X-Vault-Token": token})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    names = (_req("keys", method="LIST").get("data") or {}).get("keys") or []
+    findings: list[CryptoFinding] = []
+    for name in names:
+        meta = (_req(f"keys/{name}").get("data") or {})
+        ktype = str(meta.get("type", "unknown")).lower()
+        loc = f"{base}/v1/{mount}/keys/{name}"
+        if ktype.startswith(("rsa-", "ecdsa-", "ed25519")):
+            prim = "signature" if ktype.startswith(("ecdsa-", "ed25519")) else "pke"
+            findings.append(CryptoFinding(
+                source="vault_transit", location=loc, algorithm=f"Vault-{ktype.upper()}", primitive=prim,
+                nist_quantum_level=0, exposure="data_at_rest", data_ttl_years=15,
+                remediation_hint="Migrate Vault Transit key to aes256-gcm96 (symmetric) or PQC plugin (ML-DSA / ML-KEM)",
+            ))
+        elif ktype.startswith(("aes256", "chacha20")):
+            findings.append(CryptoFinding(
+                source="vault_transit", location=loc, algorithm=f"Vault-{ktype.upper()}", primitive="ae",
+                nist_quantum_level=5, exposure="data_at_rest", data_ttl_years=15,
+                remediation_hint="Compliant with CNSA 2.0 256-bit symmetric standards",
+            ))
+        elif ktype.startswith("aes128"):
+            findings.append(CryptoFinding(
+                source="vault_transit", location=loc, algorithm="AES-128-GCM", primitive="block-cipher",
+                nist_quantum_level=0, exposure="data_at_rest", data_ttl_years=15,
+                remediation_hint="Rotate Vault Transit key from aes128-gcm96 to aes256-gcm96 (CNSA 2.0)",
+            ))
+    return findings
