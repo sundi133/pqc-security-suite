@@ -11,8 +11,8 @@ Environment configuration:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
-import hmac
 import ipaddress
 import json
 import os
@@ -20,8 +20,10 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import urllib.parse
 import zipfile
 from collections import Counter
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -33,12 +35,14 @@ from src.agents.artifacts import verify_audit_pack
 from src.cbom.repo_scanner import scan_repository
 from src.cbom.risk_and_bom import build_cyclonedx_1_7_cbom, validate_cyclonedx_cbom
 from src.cbom.sarif import cbom_to_sarif
+from src.platform.auth import auth_configured, check_rbac
 from src.platform.frameworks import (
     create_signed_attestation,
     evaluate_compliance,
     render_board_report_markdown,
     verify_attestation_record,
 )
+from src.platform.monitor import run_drift_check
 from src.platform.store import PlatformStore
 from src.redteam.findings import endpoint_findings
 from src.redteam.identity_probe import probe_identity
@@ -47,6 +51,7 @@ from src.redteam.targets import TargetError, host_matches, parse_target
 from src.redteam.tls_probe import probe_endpoint_pqc
 from src.runtime.agility_service import ManagedAgilityService
 from src.runtime.canary import run_pqc_canary
+from src.runtime.keyring_vault import vault_enabled
 from src.runtime.shadow_sensor import (
     TLSParseError,
     classify_runtime_flow,
@@ -81,13 +86,15 @@ def _agility(request: Request) -> ManagedAgilityService:
 
 
 def _actor_meta(request: Request) -> tuple[str, str, str]:
-    """Return (actor_type, actor_name, channel) from request headers with safe defaults."""
+    """Return (actor_type, actor_name, channel) using authenticated principal when available."""
+    principal = getattr(request.state, "principal", None)
+    if principal is not None:
+        return principal.actor_type, principal.name, principal.channel
     raw_type = request.headers.get("x-actor-type", "").strip().lower()
     raw_name = request.headers.get("x-actor-name", "").strip()
     if raw_type in ("agent", "sensor", "system"):
         ch = "sensor" if raw_type == "sensor" else ("mcp" if "mcp" in raw_name.lower() else "api")
         return raw_type, raw_name or f"{raw_type}-client", ch
-    # Distinguish browser UI clicks from direct REST API calls
     referer = request.headers.get("referer", "")
     ch = "ui" if referer else "api"
     return "human", raw_name or ("web-user" if ch == "ui" else "api-user"), ch
@@ -140,14 +147,12 @@ def _check_probe_policy(host: str) -> str | None:
     return None
 
 
-def _check_auth(request: Request) -> JSONResponse | None:
-    expected = os.environ.get("PQC_WEB_API_KEY", "").strip()
-    if not expected:
-        return None
-    header = request.headers.get("authorization", "")
-    token = header.removeprefix("Bearer ").strip() if header.startswith("Bearer ") else request.headers.get("x-api-key", "").strip()
-    if not token or not hmac.compare_digest(token, expected):
-        return JSONResponse({"error": "Unauthorized: provide a valid Bearer token or X-API-Key."}, status_code=401)
+def _check_auth(request: Request, min_role: str = "viewer") -> JSONResponse | None:
+    principal, err = check_rbac(request, min_role=min_role)
+    if err is not None:
+        body, status_code = err
+        return JSONResponse(body, status_code=status_code)
+    request.state.principal = principal
     return None
 
 
@@ -259,13 +264,25 @@ async def health(request: Request) -> JSONResponse:
         "liboqs_version": liboqs_ver,
         "openssl_mlkem": openssl_mlkem,
         "scan_root_configured": bool(os.environ.get("PQC_WEB_SCAN_ROOT", "").strip()),
-        "auth_enabled": bool(os.environ.get("PQC_WEB_API_KEY", "").strip()),
+        "auth_enabled": auth_configured(),
+        "rbac_enabled": bool(os.environ.get("PQC_RBAC_KEYS", "").strip()),
+        "oidc_enabled": bool(
+            os.environ.get("PQC_OIDC_JWKS_URL", "").strip()
+            or os.environ.get("PQC_OIDC_PUBLIC_KEY_PEM", "").strip()
+        ),
+        "keyring_vault_encrypted": vault_enabled(),
         "agent_discovery": {
             "openapi": "/openapi.json",
             "llms_txt": "/llms.txt",
             "mcp_manifest": "/.well-known/mcp.json",
         },
     })
+
+
+async def api_auth_whoami(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="viewer"):
+        return auth_err
+    return JSONResponse({"principal": request.state.principal.to_dict()})
 
 
 async def openapi_json(request: Request) -> JSONResponse:
@@ -304,7 +321,7 @@ async def api_activity_list(request: Request) -> JSONResponse:
 
 
 async def api_probe(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     try:
         body = await request.json()
@@ -336,7 +353,7 @@ async def api_probe(request: Request) -> JSONResponse:
 
 
 async def api_scan(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     scan_root_raw = os.environ.get("PQC_WEB_SCAN_ROOT", "").strip()
     if not scan_root_raw:
@@ -477,7 +494,7 @@ async def api_waivers_list(request: Request) -> JSONResponse:
 
 
 async def api_waivers_create(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     atype, aname, ach = _actor_meta(request)
     try:
@@ -509,7 +526,7 @@ async def api_waivers_create(request: Request) -> JSONResponse:
 
 
 async def api_waivers_update(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="approver"):
         return auth_err
     atype, aname, ach = _actor_meta(request)
     try:
@@ -550,7 +567,7 @@ async def api_vendors_list(request: Request) -> JSONResponse:
 
 
 async def api_vendors_create(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     try:
         body = await request.json()
@@ -571,7 +588,7 @@ async def api_vendors_create(request: Request) -> JSONResponse:
 
 
 async def api_vendor_probe(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     store = _store(request)
     vid = request.path_params["vendor_id"]
@@ -599,7 +616,7 @@ async def api_attestations_list(request: Request) -> JSONResponse:
 
 
 async def api_attestations_create(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="approver"):
         return auth_err
     try:
         body = await request.json() if (await request.body()) else {}
@@ -648,7 +665,7 @@ async def api_agility_policies_list(request: Request) -> JSONResponse:
 
 
 async def api_agility_policies_create(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     try:
         body = await request.json()
@@ -666,7 +683,7 @@ async def api_agility_policies_create(request: Request) -> JSONResponse:
 
 
 async def api_agility_policy_rotate(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     try:
         raw = await request.body()
@@ -733,7 +750,7 @@ async def api_agility_decrypt(request: Request) -> JSONResponse:
 
 
 async def api_agility_reencrypt_batch(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     try:
         body = await request.json()
@@ -780,7 +797,7 @@ async def api_runtime_flows_list(request: Request) -> JSONResponse:
 
 
 async def api_runtime_flows_ingest(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     try:
         body = await request.json()
@@ -868,7 +885,7 @@ async def api_canary_list(request: Request) -> JSONResponse:
 
 
 async def api_canary_run(request: Request) -> JSONResponse:
-    if auth_err := _check_auth(request):
+    if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     try:
         body = await request.json()
@@ -897,13 +914,123 @@ async def api_canary_run(request: Request) -> JSONResponse:
     return JSONResponse({"run": run_meta, "canary": result})
 
 
+# ------------------------------------------------------------------ Stage 5: drift monitor, alerts & webhooks
+async def api_alerts_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="viewer"):
+        return auth_err
+    only_open = request.query_params.get("only_open") in ("1", "true", "yes")
+    alerts = _store(request).list_alerts(limit=50, only_open=only_open)
+    return JSONResponse({
+        "alerts": alerts,
+        "open_count": sum(1 for a in alerts if not a["acknowledged"]),
+    })
+
+
+async def api_alert_ack(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="operator"):
+        return auth_err
+    rec = _store(request).acknowledge_alert(request.path_params["alert_id"])
+    if rec is None:
+        return JSONResponse({"error": "Alert not found."}, status_code=404)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="acknowledge_alert", target=rec["id"], status="ok",
+        summary=f"Acknowledged alert {rec['id']}: {rec['title'][:120]}",
+    )
+    return JSONResponse({"alert": rec})
+
+
+async def api_monitor_run(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="operator"):
+        return auth_err
+    try:
+        raw = await request.body()
+        body = json.loads(raw) if raw else {}
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    reprobe = bool((body or {}).get("reprobe_endpoints", False))
+    res = run_drift_check(_store(request), reprobe_endpoints=reprobe, probe_fn=_run_target_probe)
+    return JSONResponse(res)
+
+
+async def api_webhooks_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="viewer"):
+        return auth_err
+    return JSONResponse({"webhooks": _store(request).list_webhooks()})
+
+
+async def api_webhooks_create(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    url = str(body.get("url") or "").strip()
+    parsed_u = urllib.parse.urlparse(url)
+    if parsed_u.scheme not in ("http", "https") or not parsed_u.hostname:
+        return JSONResponse({"error": "Webhook 'url' must be a valid http(s) URL."}, status_code=400)
+    if policy_err := _check_probe_policy(parsed_u.hostname.lower()):
+        return JSONResponse({"error": f"Webhook target blocked: {policy_err}"}, status_code=403)
+    try:
+        rec = _store(request).create_webhook(
+            name=str(body.get("name") or ""),
+            url=url,
+            fmt=str(body.get("format") or "generic"),
+            secret=str(body.get("secret") or ""),
+            events=body.get("events") if isinstance(body.get("events"), list) else None,
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="create_webhook", target=rec["name"], status="ok",
+        summary=f"Registered {rec['format']} alert webhook {rec['name']} ({parsed_u.hostname})",
+    )
+    return JSONResponse({"webhook": rec}, status_code=201)
+
+
+async def api_webhooks_delete(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    ok = _store(request).delete_webhook(request.path_params["webhook_id"])
+    return JSONResponse({"deleted": ok}, status_code=200 if ok else 404)
+
+
 def create_app(db_path: str | Path | None = None) -> Starlette:
-    application = Starlette(routes=[
+    @asynccontextmanager
+    async def lifespan(app_inst: Starlette):
+        task = None
+        try:
+            interval = int(os.environ.get("PQC_DRIFT_INTERVAL_SECONDS", "0") or 0)
+        except ValueError:
+            interval = 0
+        if interval > 0:
+            async def _drift_loop():
+                while True:
+                    await asyncio.sleep(interval)
+                    try:
+                        await asyncio.to_thread(
+                            run_drift_check, app_inst.state.store, reprobe_endpoints=True, probe_fn=_run_target_probe
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+            task = asyncio.create_task(_drift_loop())
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+
+    application = Starlette(lifespan=lifespan, routes=[
         Route("/", index, methods=["GET"]),
         Route("/openapi.json", openapi_json, methods=["GET"]),
         Route("/llms.txt", llms_txt, methods=["GET"]),
         Route("/.well-known/mcp.json", mcp_manifest, methods=["GET"]),
         Route("/api/v1/health", health, methods=["GET"]),
+        Route("/api/v1/auth/whoami", api_auth_whoami, methods=["GET"]),
         Route("/api/v1/activity", api_activity_list, methods=["GET"]),
         Route("/api/v1/probe", api_probe, methods=["POST"]),
         Route("/api/v1/scan", api_scan, methods=["POST"]),
@@ -936,6 +1063,13 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
         Route("/api/v1/runtime/parse-hello", api_runtime_parse_hello, methods=["POST"]),
         Route("/api/v1/canary", api_canary_list, methods=["GET"]),
         Route("/api/v1/canary/run", api_canary_run, methods=["POST"]),
+        # Stage 5: Enterprise Drift Monitor, Alerts & Webhooks
+        Route("/api/v1/alerts", api_alerts_list, methods=["GET"]),
+        Route("/api/v1/alerts/{alert_id}/ack", api_alert_ack, methods=["POST"]),
+        Route("/api/v1/monitor/run", api_monitor_run, methods=["POST"]),
+        Route("/api/v1/webhooks", api_webhooks_list, methods=["GET"]),
+        Route("/api/v1/webhooks", api_webhooks_create, methods=["POST"]),
+        Route("/api/v1/webhooks/{webhook_id}", api_webhooks_delete, methods=["DELETE"]),
     ])
     application.state.store = PlatformStore(db_path)
     return application

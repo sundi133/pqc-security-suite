@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-API_VERSION = "2.6.0"
+API_VERSION = "2.7.0"
 
 MCP_TOOL_CATALOG: list[dict[str, str]] = [
     # Stage 1: Guarded codebase audit, sandboxed remediation & ML-DSA audit pack
@@ -271,6 +271,41 @@ def build_openapi_spec(base_url: str) -> dict:
                 "get": _op("Unified Human + AI Agent activity and approval audit trail", "Governance", params=[
                     {"name": "actor_type", "in": "query", "schema": {"type": "string", "enum": ["human", "agent", "sensor"]}},
                     {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}},
+                ]),
+            },
+            "/api/v1/auth/whoami": {
+                "get": _op("Return authenticated principal, RBAC role, auth mode, and effective permissions", "Governance"),
+            },
+            "/api/v1/alerts": {
+                "get": _op("List continuous PQC drift alerts (waiver expiry, shadow crypto, regressions, Mosca risk)", "Drift Monitor", params=[
+                    {"name": "only_open", "in": "query", "schema": {"type": "boolean"}},
+                ]),
+            },
+            "/api/v1/alerts/{alert_id}/ack": {
+                "post": _op("Acknowledge an open drift alert", "Drift Monitor", params=[
+                    {"name": "alert_id", "in": "path", "required": True, "schema": {"type": "string"}},
+                ]),
+            },
+            "/api/v1/monitor/run": {
+                "post": _op("Execute an on-demand PQC drift check and fan out new alerts to webhooks", "Drift Monitor", req_schema={
+                    "type": "object",
+                    "properties": {"reprobe_endpoints": {"type": "boolean", "default": False}},
+                }),
+            },
+            "/api/v1/webhooks": {
+                "get": _op("List configured Slack / JSON alert webhooks", "Drift Monitor"),
+                "post": _op("Register a Slack or generic JSON alert webhook (admin role, SSRF-protected)", "Drift Monitor", status_ok="201", req_schema={
+                    "type": "object", "required": ["name", "url"],
+                    "properties": {
+                        "name": {"type": "string"}, "url": {"type": "string"},
+                        "format": {"type": "string", "enum": ["generic", "slack"], "default": "generic"},
+                        "secret": {"type": "string"}, "events": {"type": "array", "items": {"type": "string"}},
+                    },
+                }),
+            },
+            "/api/v1/webhooks/{webhook_id}": {
+                "delete": _op("Delete an alert webhook (admin role)", "Drift Monitor", params=[
+                    {"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "string"}},
                 ]),
             },
         },

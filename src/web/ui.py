@@ -306,12 +306,14 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="row-actions">
           <input id="att-org" class="input" style="width:170px;height:30px;font-size:12px" placeholder="Organization name" value="Acme Corp" />
           <button id="att-btn" class="btn btn-primary btn-sm" onclick="issueAttestation()">Sign Quarterly Attestation</button>
+          <button id="drift-btn" class="btn btn-outline btn-sm" onclick="runDriftCheck()">Run Drift Check</button>
           <button class="btn btn-outline btn-sm" onclick="downloadBoardReport()">Board Report (.md)</button>
           <button class="btn btn-outline btn-sm" onclick="loadCompliance()">Refresh</button>
         </div>
       </div>
       <div class="card-content">
         <div id="att-banner"></div>
+        <div id="alerts-block"></div>
         <div id="fw-grid" class="fw-grid"></div>
         <div id="monitored-block"></div>
       </div>
@@ -536,6 +538,34 @@ DASHBOARD_HTML = """<!doctype html>
         <div id="verify-result" style="margin-top:12px"></div>
       </div>
     </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Drift Alert Webhooks &amp; RBAC Security Posture</h2>
+          <p class="card-desc">Deliver real-time Slack or HMAC-signed JSON alerts on waiver expiry, shadow crypto, and endpoint PQC regressions.</p>
+        </div>
+        <span id="rbac-badge" class="badge badge-mono">Checking auth…</span>
+      </div>
+      <div class="card-content">
+        <div class="form-2col">
+          <div class="field"><label class="label">Webhook name</label><input id="wh-name" class="input" placeholder="e.g. #secops-pqc-alerts" /></div>
+          <div class="field"><label class="label">Target URL (https://)</label><input id="wh-url" class="input mono" placeholder="https://hooks.slack.com/services/..." /></div>
+          <div class="field"><label class="label">Payload format</label><select id="wh-fmt" class="select"><option value="slack">Slack Incoming Webhook</option><option value="generic">Generic JSON + HMAC-SHA256</option></select></div>
+          <div class="field"><label class="label">Signing secret (optional)</label><input id="wh-secret" class="input mono" placeholder="Optional X-PQC-Signature secret" /></div>
+        </div>
+        <div class="row-actions" style="margin-top:10px">
+          <button class="btn btn-primary btn-sm" onclick="addWebhook()">Add Webhook</button>
+          <span id="wh-msg" class="cell-muted"></span>
+        </div>
+        <div class="table-wrap" style="margin-top:14px">
+          <table>
+            <thead><tr><th>Name</th><th>Format</th><th>Endpoint</th><th>Signing</th><th>Action</th></tr></thead>
+            <tbody id="wh-tbody"><tr><td colspan="5" style="text-align:center;color:var(--muted-foreground);padding:18px">No alert webhooks configured.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </section>
 
   <!-- TAB 6: RUNTIME AGILITY, SHADOW SENSOR & CANARY ROLLOUT -->
@@ -653,7 +683,7 @@ function showTab(name, btn) {
   else document.querySelector(`.tab-trigger[onclick*="'${name}'"]`)?.classList.add('active');
   if (name === 'compliance') loadCompliance();
   if (name === 'vendors') loadVendors(vendorsOnlyRef);
-  if (name === 'governance') { loadWaivers(); loadAttestations(); loadActivity(activityActorFilter); renderMcpSnippet(); }
+  if (name === 'governance') { loadWaivers(); loadAttestations(); loadActivity(activityActorFilter); renderMcpSnippet(); loadWebhooks(); }
   if (name === 'runtime') { loadCanaryHistory(); loadRuntimeFlows(flowsOnlyShadow); loadAgility(); }
 }
 
@@ -765,6 +795,7 @@ async function loadCompliance() {
       monHtml = `<div class="alert">Get started: run a probe in <strong>Live Endpoint</strong> or scan a repo in <strong>CBOM &amp; Repo</strong> to populate continuous compliance scorecards.</div>`;
     }
     document.getElementById('monitored-block').innerHTML = monHtml;
+    loadAlerts();
   } catch (e) {
     document.getElementById('att-banner').innerHTML = `<div class="alert alert-err">${esc(e.message)}</div>`;
   }
@@ -1265,7 +1296,7 @@ async function loadAgility() {
       <td class="nowrap"><span class="badge badge-mono badge-ok">${esc(p.kem_alg)}</span></td>
       <td class="nowrap">${p.hybrid_mode ? '<span class="badge badge-info">Hybrid X25519</span>' : '<span class="badge">Pure PQC</span>'}</td>
       <td class="nowrap"><code>${esc(p.active_key_id)}</code><div class="cell-muted">v${esc(p.version)} · rot ${esc(p.rotation_days)}d</div></td>
-      <td class="nowrap">${esc(p.key_count)} active/retained</td>
+      <td class="nowrap">${esc(p.key_count)} active/retained<div class="cell-muted">${p.keyring_encrypted ? '<span class="badge badge-ok" style="padding:1px 6px;font-size:10.5px">Vault AES-256-GCM</span>' : '<span class="badge" style="padding:1px 6px;font-size:10.5px">Set PQC_MASTER_KEY</span>'}</div></td>
       <td class="nowrap"><div class="row-actions">
         <button class="btn btn-outline btn-sm" onclick="rotatePolicy('${esc(p.name)}', null)">Rotate Key</button>
         ${p.kem_alg !== 'ML-KEM-1024' ? `<button class="btn btn-outline btn-sm" onclick="rotatePolicy('${esc(p.name)}', 'ML-KEM-1024')">Upgrade ML-KEM-1024</button>` : ''}
@@ -1353,6 +1384,89 @@ function renderDemoEnvelopes() {
       <td class="nowrap"><span class="badge badge-mono badge-ok">${esc(x.envelope.alg)}</span></td>
       <td class="nowrap">${esc(x.envelope_json.length)} B</td>
     </tr>`).join('') + '</tbody></table></div>';
+}
+
+// ------------------------------------------------------------------ STAGE 5: DRIFT ALERTS & WEBHOOKS
+async function loadAlerts() {
+  try {
+    const d = await (await fetch('/api/v1/alerts?only_open=true')).json();
+    const list = d.alerts || [];
+    const blk = document.getElementById('alerts-block');
+    if (!blk) return;
+    if (!list.length) { blk.innerHTML = ''; return; }
+    blk.innerHTML = `<div class="section-label" style="margin-top:0">Open Drift Alerts (${list.length})</div>
+      <div class="table-wrap" style="margin-bottom:16px"><table><thead><tr><th>Severity</th><th>Category</th><th>Alert</th><th>Target</th><th>Action</th></tr></thead><tbody>`
+      + list.slice(0, 8).map(a => {
+        const cls = a.severity === 'critical' ? 'badge-err' : a.severity === 'high' ? 'badge-high' : 'badge-warn';
+        return `<tr>
+          <td class="nowrap"><span class="badge badge-mono ${cls}">${esc(a.severity)}</span></td>
+          <td class="nowrap"><code>${esc(a.category)}</code></td>
+          <td><div style="font-weight:500">${esc(a.title)}</div><div class="cell-muted">${esc(a.detail)}</div></td>
+          <td class="nowrap"><code>${esc(a.target || '—')}</code></td>
+          <td class="nowrap"><button class="btn btn-outline btn-sm" onclick="ackAlert('${esc(a.id)}')">Acknowledge</button></td>
+        </tr>`;
+      }).join('') + '</tbody></table></div>';
+  } catch {}
+}
+
+async function runDriftCheck() {
+  const btn = document.getElementById('drift-btn'), banner = document.getElementById('att-banner');
+  btn.disabled = true; btn.textContent = 'Checking drift…';
+  try {
+    const r = await fetch('/api/v1/monitor/run', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ reprobe_endpoints: false }) });
+    const d = await r.json();
+    if (!r.ok) { banner.innerHTML = `<div class="alert alert-err" style="margin-bottom:14px">${esc(d.error)}</div>`; return; }
+    banner.innerHTML = `<div class="alert alert-ok" style="margin-bottom:14px">Drift check complete: ${esc(d.signals_found)} signal(s) evaluated, <strong>${esc(d.new_alerts)}</strong> new alert(s), ${esc(d.webhooks_delivered)} webhook delivery(ies).</div>`;
+    loadAlerts();
+  } finally { btn.disabled = false; btn.textContent = 'Run Drift Check'; }
+}
+
+async function ackAlert(id) {
+  await fetch(`/api/v1/alerts/${encodeURIComponent(id)}/ack`, { method: 'POST' });
+  loadAlerts();
+}
+
+async function loadWebhooks() {
+  try {
+    const [wh, me] = await Promise.all([
+      fetch('/api/v1/webhooks').then(r => r.json()),
+      fetch('/api/v1/auth/whoami').then(r => r.json()),
+    ]);
+    const p = me.principal || {};
+    const rbacEl = document.getElementById('rbac-badge');
+    if (rbacEl) rbacEl.textContent = `Role: ${p.role || 'open'} · ${p.auth_mode || 'open'}`;
+    const list = wh.webhooks || [];
+    document.getElementById('wh-tbody').innerHTML = list.length ? list.map(w => `<tr>
+      <td class="nowrap"><strong>${esc(w.name)}</strong></td>
+      <td class="nowrap"><span class="badge badge-mono">${esc(w.format)}</span></td>
+      <td><code>${esc(w.url)}</code></td>
+      <td class="nowrap">${w.has_secret ? '<span class="badge badge-ok">HMAC-SHA256</span>' : '<span class="badge">unsigned</span>'}</td>
+      <td class="nowrap"><button class="btn btn-outline btn-sm" onclick="deleteWebhook('${esc(w.id)}')">Remove</button></td>
+    </tr>`).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted-foreground);padding:18px">No alert webhooks configured.</td></tr>';
+  } catch {}
+}
+
+async function addWebhook() {
+  const msg = document.getElementById('wh-msg'); msg.textContent = '';
+  const r = await fetch('/api/v1/webhooks', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      name: document.getElementById('wh-name').value,
+      url: document.getElementById('wh-url').value,
+      format: document.getElementById('wh-fmt').value,
+      secret: document.getElementById('wh-secret').value,
+    }),
+  });
+  const d = await r.json();
+  if (!r.ok) { msg.textContent = d.error; return; }
+  document.getElementById('wh-name').value = ''; document.getElementById('wh-url').value = ''; document.getElementById('wh-secret').value = '';
+  msg.textContent = `Registered webhook ${d.webhook.name}.`;
+  loadWebhooks();
+}
+
+async function deleteWebhook(id) {
+  await fetch(`/api/v1/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  loadWebhooks();
 }
 
 checkHealth();
