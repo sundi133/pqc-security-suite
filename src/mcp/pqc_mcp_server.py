@@ -27,15 +27,18 @@ except ImportError:  # mcp 1.x
 
 from src.agents.session import AuditSession, ToolError
 from src.agents.swarm import SYSTEM_PROMPT
+from src.platform.evidence_pack import simulate_migration_roadmap
 from src.platform.frameworks import (
     evaluate_compliance,
     render_board_report_markdown,
     verify_attestation_record,
 )
+from src.platform.git_automation import build_remediation_pr_plan, open_github_pull_request
 from src.platform.store import PlatformStore
 from src.redteam.targets import TargetError, parse_target
 from src.runtime.agility_service import ManagedAgilityService
 from src.runtime.canary import run_pqc_canary
+from src.runtime.pki_lab import run_pki_stress_test
 from src.runtime.shadow_sensor import (
     TLSParseError,
     classify_runtime_flow,
@@ -491,6 +494,51 @@ def agility_reencrypt_batch(policy: str, envelopes: list[str]) -> str:
         summary=f"Re-encryption {job['id']}: {job['upgraded']} upgraded, {job['already_current']} current, {job['failed']} failed",
     )
     return _json(res)
+
+
+# ================================================================== STAGE 6: PKI LAB, ROI SIMULATOR & GITHUB PR BOT
+@mcp.tool()
+def run_pki_stress_test_lab(domain: str = "pqc-lab.internal", algorithm: str = "ML-DSA-65", chain_depth: int = 3) -> str:
+    """Generate a real FIPS 204 ML-DSA X.509 certificate chain and run a live full-PQC TLS 1.3 handshake stress test."""
+    if _remote_base():
+        return _json(_remote_request("POST", "/api/v1/pki/stress-test", {
+            "domain": domain, "algorithm": algorithm, "chain_depth": chain_depth, "run_live_handshake": True,
+        }))
+    try:
+        res = run_pki_stress_test(domain=domain, algorithm=algorithm, chain_depth=chain_depth, run_live_handshake=True)
+    except Exception as exc:  # noqa: BLE001
+        return _json({"error": str(exc)})
+    _local_store().record_activity(
+        actor_type="agent", actor_name=_actor_name(), channel="mcp",
+        action="pki_stress_test", target=res["domain"], status="ok",
+        summary=f"PKI lab {res['algorithm']} ({res['sizing']['presented_wire_bytes']} B presented)",
+    )
+    return _json(res)
+
+
+@mcp.tool()
+def simulate_pqc_roadmap(crqc_year: int = 2035, eng_day_rate: int = 1200, team_size: int = 3) -> str:
+    """Simulate Mosca HNDL exposure, engineering sprints, budget ($), and 3-wave PQC migration roadmap."""
+    if _remote_base():
+        return _json(_remote_request(
+            "GET", f"/api/v1/roadmap/simulate?crqc_year={int(crqc_year)}&eng_day_rate={int(eng_day_rate)}&team_size={int(team_size)}"
+        ))
+    return _json(simulate_migration_roadmap(_local_store(), crqc_year=crqc_year, eng_day_rate=eng_day_rate, team_size=team_size))
+
+
+@mcp.tool()
+def plan_github_remediation_pr(repo: str, base_branch: str = "main", execute: bool = False) -> str:
+    """Compute Before -> After compliance score delta and generate (or open if execute=True) a GitHub PQC remediation PR."""
+    if _remote_base():
+        return _json(_remote_request("POST", "/api/v1/integrations/github/pr", {
+            "repo": repo, "base_branch": base_branch, "execute": execute,
+        }))
+    try:
+        plan = build_remediation_pr_plan(_local_store(), repo=repo, base_branch=base_branch)
+        out = open_github_pull_request(plan, execute=execute)
+    except Exception as exc:  # noqa: BLE001
+        return _json({"error": str(exc)})
+    return _json(out)
 
 
 # ================================================================== MCP RESOURCES (ATTACHABLE LIVE CONTEXT)

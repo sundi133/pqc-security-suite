@@ -28,19 +28,27 @@ from pathlib import Path
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
 from src.agents.artifacts import verify_audit_pack
+from src.cbom.binary_scanner import scan_artifact_bytes
 from src.cbom.repo_scanner import scan_repository
 from src.cbom.risk_and_bom import build_cyclonedx_1_7_cbom, validate_cyclonedx_cbom
 from src.cbom.sarif import cbom_to_sarif
 from src.platform.auth import auth_configured, check_rbac
+from src.platform.evidence_pack import build_auditor_evidence_pack_zip, simulate_migration_roadmap
 from src.platform.frameworks import (
     create_signed_attestation,
     evaluate_compliance,
     render_board_report_markdown,
     verify_attestation_record,
+)
+from src.platform.git_automation import (
+    build_remediation_pr_plan,
+    handle_github_webhook,
+    open_github_pull_request,
+    verify_github_webhook_signature,
 )
 from src.platform.monitor import run_drift_check
 from src.platform.store import PlatformStore
@@ -52,6 +60,7 @@ from src.redteam.tls_probe import probe_endpoint_pqc
 from src.runtime.agility_service import ManagedAgilityService
 from src.runtime.canary import run_pqc_canary
 from src.runtime.keyring_vault import vault_enabled
+from src.runtime.pki_lab import run_pki_stress_test
 from src.runtime.shadow_sensor import (
     TLSParseError,
     classify_runtime_flow,
@@ -63,6 +72,12 @@ from src.web.agent_discovery import (
     build_llms_txt,
     build_mcp_manifest,
     build_openapi_spec,
+)
+from src.web.trust_center import (
+    build_trust_summary,
+    render_trust_badge_svg,
+    render_trust_center_html,
+    trust_center_is_public,
 )
 from src.web.ui import DASHBOARD_HTML
 
@@ -999,6 +1014,194 @@ async def api_webhooks_delete(request: Request) -> JSONResponse:
     return JSONResponse({"deleted": ok}, status_code=200 if ok else 404)
 
 
+# ------------------------------------------------------------------ Stage 6: 10x Breakthroughs (1-5)
+async def trust_center_page(request: Request) -> Response:
+    if not trust_center_is_public():
+        if auth_err := _check_auth(request, min_role="viewer"):
+            return auth_err
+    summary = build_trust_summary(_store(request), org_name=request.query_params.get("org"))
+    return HTMLResponse(render_trust_center_html(summary, _base_url(request)))
+
+
+async def trust_center_badge(request: Request) -> Response:
+    if not trust_center_is_public():
+        if auth_err := _check_auth(request, min_role="viewer"):
+            return auth_err
+    summary = build_trust_summary(_store(request), org_name=request.query_params.get("org"))
+    return Response(
+        render_trust_badge_svg(summary),
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "no-cache, max-age=60"},
+    )
+
+
+async def api_trust_summary(request: Request) -> JSONResponse:
+    if not trust_center_is_public():
+        if auth_err := _check_auth(request, min_role="viewer"):
+            return auth_err
+    return JSONResponse(build_trust_summary(_store(request), org_name=request.query_params.get("org")))
+
+
+async def api_trust_verify(request: Request) -> JSONResponse:
+    if not trust_center_is_public():
+        if auth_err := _check_auth(request, min_role="viewer"):
+            return auth_err
+    store = _store(request)
+    atts = store.list_attestations(limit=1)
+    if not atts:
+        return JSONResponse({"valid": False, "error": "No ML-DSA attestation has been signed yet."}, status_code=404)
+    full = store.get_attestation(atts[0]["id"])
+    pinned = request.query_params.get("pubkey") or None
+    return JSONResponse(verify_attestation_record(full, pinned_pubkey_hex=pinned))
+
+
+async def api_pki_stress_test(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="operator"):
+        return auth_err
+    try:
+        raw = await request.body()
+        body = json.loads(raw) if raw else {}
+        res = run_pki_stress_test(
+            domain=str((body or {}).get("domain") or "pqc-lab.internal"),
+            algorithm=str((body or {}).get("algorithm") or "ML-DSA-65"),
+            chain_depth=int((body or {}).get("chain_depth") or 3),
+            run_live_handshake=bool((body or {}).get("run_live_handshake", True)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="pki_stress_test", target=res["domain"], status="ok",
+        summary=(
+            f"Generated {res['algorithm']} {res['chain_depth']}-cert chain "
+            f"({res['sizing']['presented_wire_bytes']} B presented, live PQC TLS="
+            f"{'OK' if res['live_full_pqc_handshake'].get('verified_chain') else 'n/a'})"
+        ),
+    )
+    return JSONResponse(res)
+
+
+async def api_scan_artifact(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="operator"):
+        return auth_err
+    ctype = request.headers.get("content-type", "").lower()
+    filename = "artifact.bin"
+    raw = b""
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            return JSONResponse({"error": "Missing multipart field 'file' (.tar, .jar, binary, or config)."}, status_code=400)
+        filename = getattr(upload, "filename", None) or "artifact.bin"
+        raw = await upload.read()
+    else:
+        try:
+            body = await request.json()
+            filename = str(body.get("filename") or "artifact.bin")
+            if "content_b64" in body:
+                raw = base64.b64decode(str(body["content_b64"]))
+            elif "content" in body:
+                raw = str(body["content"]).encode("utf-8")
+            else:
+                return JSONResponse({"error": "Provide multipart 'file' or JSON 'content_b64'/'content'."}, status_code=400)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"error": f"Invalid artifact payload: {exc}"}, status_code=400)
+
+    if len(raw) > MAX_UPLOAD_BYTES:
+        return JSONResponse({"error": "Uploaded artifact exceeds 25 MB limit."}, status_code=413)
+
+    res = scan_artifact_bytes(raw, filename)
+    store = _store(request)
+    if request.query_params.get("save") in ("1", "true", "yes"):
+        summary = summarize_cbom(res["cbom"], store.active_waiver_fingerprints())
+        store.record_scan(f"artifact:{res['artifact']}", res["cbom"], {"files_scanned": 1, "files_seen": 1}, summary, res["schema_valid"])
+    atype, aname, ach = _actor_meta(request)
+    store.record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="scan_artifact", target=res["artifact"], status="ok",
+        summary=f"Scanned {res['artifact_kind']} ({res['bytes_scanned']} B): {res['vulnerable_count']} vulnerable, {res['safe_count']} safe",
+    )
+    return JSONResponse(res)
+
+
+async def api_github_pr(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="operator"):
+        return auth_err
+    try:
+        body = await request.json()
+        plan = build_remediation_pr_plan(
+            _store(request),
+            repo=str(body.get("repo") or ""),
+            base_branch=str(body.get("base_branch") or "main"),
+            head_branch=str(body.get("head_branch") or ""),
+            title=str(body.get("title") or ""),
+            fixed_findings=body.get("fixed_findings") if isinstance(body.get("fixed_findings"), list) else None,
+            patch_summary=str(body.get("patch_summary") or ""),
+            sandbox_verified=bool(body.get("sandbox_verified", True)),
+            attestation_id=str(body.get("attestation_id") or ""),
+        )
+        execute = bool(body.get("execute", False))
+        out = open_github_pull_request(plan, execute=execute)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="github_remediation_pr", target=plan["repo"], status="ok",
+        summary=(
+            f"Prepared PQC PR ({out['mode']}) for {plan['repo']}: "
+            f"+{plan['compliance_delta']['score_delta_pct']}% compliance"
+        ),
+    )
+    return JSONResponse(out)
+
+
+async def api_github_webhook(request: Request) -> JSONResponse:
+    raw = await request.body()
+    secret = os.environ.get("PQC_GITHUB_WEBHOOK_SECRET", "").strip()
+    if secret:
+        sig = request.headers.get("x-hub-signature-256", "")
+        if not verify_github_webhook_signature(raw, sig, secret):
+            return JSONResponse({"error": "Invalid X-Hub-Signature-256 signature."}, status_code=401)
+    try:
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Webhook payload must be valid JSON."}, status_code=400)
+    event_type = request.headers.get("x-github-event", "push").strip() or "push"
+    return JSONResponse(handle_github_webhook(_store(request), event_type, payload))
+
+
+async def api_roadmap_simulate(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="viewer"):
+        return auth_err
+    try:
+        crqc = int(request.query_params.get("crqc_year") or os.environ.get("PQC_CRQC_YEAR", "2035") or 2035)
+        rate = int(request.query_params.get("eng_day_rate") or 1200)
+        team = int(request.query_params.get("team_size") or 3)
+    except ValueError:
+        return JSONResponse({"error": "crqc_year, eng_day_rate, and team_size must be integers."}, status_code=400)
+    return JSONResponse(simulate_migration_roadmap(_store(request), crqc_year=crqc, eng_day_rate=rate, team_size=team))
+
+
+async def api_evidence_pack_zip(request: Request) -> Response:
+    if auth_err := _check_auth(request, min_role="viewer"):
+        return auth_err
+    org = (request.query_params.get("org") or os.environ.get("PQC_TRUST_ORG_NAME") or "Organization").strip()[:120]
+    zip_bytes, manifest = build_auditor_evidence_pack_zip(_store(request), org_name=org)
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(
+        actor_type=atype, actor_name=aname, channel=ach,
+        action="export_evidence_pack", target=org, status="ok",
+        summary=f"Generated ML-DSA signed Auditor Evidence Pack ({len(manifest['artifacts'])} artifacts, {manifest['signature_alg']})",
+    )
+    return Response(
+        zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="pqc-auditor-evidence-pack.zip"'},
+    )
+
+
 def create_app(db_path: str | Path | None = None) -> Starlette:
     @asynccontextmanager
     async def lifespan(app_inst: Starlette):
@@ -1026,6 +1229,10 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
 
     application = Starlette(lifespan=lifespan, routes=[
         Route("/", index, methods=["GET"]),
+        Route("/trust", trust_center_page, methods=["GET"]),
+        Route("/trust/badge.svg", trust_center_badge, methods=["GET"]),
+        Route("/api/v1/trust", api_trust_summary, methods=["GET"]),
+        Route("/api/v1/trust/verify", api_trust_verify, methods=["GET"]),
         Route("/openapi.json", openapi_json, methods=["GET"]),
         Route("/llms.txt", llms_txt, methods=["GET"]),
         Route("/.well-known/mcp.json", mcp_manifest, methods=["GET"]),
@@ -1070,6 +1277,13 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
         Route("/api/v1/webhooks", api_webhooks_list, methods=["GET"]),
         Route("/api/v1/webhooks", api_webhooks_create, methods=["POST"]),
         Route("/api/v1/webhooks/{webhook_id}", api_webhooks_delete, methods=["DELETE"]),
+        # Stage 6: 10x Breakthroughs (PKI Lab, Binary/OCI Scanner, GitHub PR Bot, ROI Simulator & Auditor Evidence Pack)
+        Route("/api/v1/pki/stress-test", api_pki_stress_test, methods=["POST"]),
+        Route("/api/v1/scan/artifact", api_scan_artifact, methods=["POST"]),
+        Route("/api/v1/integrations/github/pr", api_github_pr, methods=["POST"]),
+        Route("/api/v1/integrations/github/webhook", api_github_webhook, methods=["POST"]),
+        Route("/api/v1/roadmap/simulate", api_roadmap_simulate, methods=["GET"]),
+        Route("/api/v1/compliance/evidence-pack.zip", api_evidence_pack_zip, methods=["GET"]),
     ])
     application.state.store = PlatformStore(db_path)
     return application

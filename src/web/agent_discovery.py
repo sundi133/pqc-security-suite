@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-API_VERSION = "2.7.0"
+API_VERSION = "3.0.0"
 
 MCP_TOOL_CATALOG: list[dict[str, str]] = [
     # Stage 1: Guarded codebase audit, sandboxed remediation & ML-DSA audit pack
@@ -36,6 +36,10 @@ MCP_TOOL_CATALOG: list[dict[str, str]] = [
     {"name": "agility_encrypt", "stage": "runtime", "description": "Encrypt a payload under a named hybrid ML-KEM + AES-256-GCM policy."},
     {"name": "agility_rotate_policy", "stage": "runtime", "description": "Atomically rotate active key_id and optionally upgrade ML-KEM-768 -> ML-KEM-1024 with zero downtime."},
     {"name": "agility_reencrypt_batch", "stage": "runtime", "description": "Upgrade stale envelopes in batch to the policy's active key/algorithm and log an audit job."},
+    # Stage 6: 10x Breakthroughs (PKI Stress Lab, Migration ROI Simulator & GitHub PR Automation)
+    {"name": "run_pki_stress_test_lab", "stage": "runtime", "description": "Generate a real FIPS 204 ML-DSA X.509 certificate chain and run a live full-PQC TLS 1.3 handshake stress test."},
+    {"name": "simulate_pqc_roadmap", "stage": "compliance", "description": "Simulate Mosca HNDL exposure, engineering sprints, budget ($), and 3-wave PQC migration roadmap for any CRQC horizon."},
+    {"name": "plan_github_remediation_pr", "stage": "governance", "description": "Compute Before -> After compliance score delta and generate (or open) a verified GitHub PQC remediation PR."},
 ]
 
 MCP_RESOURCES: list[dict[str, str]] = [
@@ -307,6 +311,47 @@ def build_openapi_spec(base_url: str) -> dict:
                 "delete": _op("Delete an alert webhook (admin role)", "Drift Monitor", params=[
                     {"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "string"}},
                 ]),
+            },
+            "/trust": {
+                "get": _op("Public Verifiable PQC Trust Center page (HTML)", "Trust Center", secured=False),
+            },
+            "/trust/badge.svg": {
+                "get": _op("Embeddable SVG PQC Verified / Readiness badge", "Trust Center", secured=False),
+            },
+            "/api/v1/trust": {
+                "get": _op("Zero-leak public PQC Trust Center summary JSON", "Trust Center", secured=False),
+            },
+            "/api/v1/pki/stress-test": {
+                "post": _op("Generate real FIPS 204 ML-DSA X.509 chain & run live full-PQC TLS 1.3 handshake stress test", "PKI Lab", req_schema={
+                    "type": "object",
+                    "properties": {
+                        "domain": {"type": "string", "default": "pqc-lab.internal"},
+                        "algorithm": {"type": "string", "enum": ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"], "default": "ML-DSA-65"},
+                        "chain_depth": {"type": "integer", "enum": [2, 3], "default": 3},
+                    },
+                }),
+            },
+            "/api/v1/scan/artifact": {
+                "post": _op("Scan compiled ELF/Mach-O/PE binary, .jar/.war/.whl archive, OCI .tar image, or data-at-rest config", "CBOM"),
+            },
+            "/api/v1/integrations/github/pr": {
+                "post": _op("Preview or open a Zero-Touch GitHub remediation PR with live Before->After compliance score delta", "Git Automation", req_schema={
+                    "type": "object", "required": ["repo"],
+                    "properties": {"repo": {"type": "string"}, "base_branch": {"type": "string"}, "execute": {"type": "boolean"}},
+                }),
+            },
+            "/api/v1/integrations/github/webhook": {
+                "post": _op("GitHub App / repo webhook receiver (HMAC X-Hub-Signature-256 verified)", "Git Automation", secured=False),
+            },
+            "/api/v1/roadmap/simulate": {
+                "get": _op("Interactive Migration ROI, sprint count, budget ($), and 3-wave PQC roadmap simulator", "Compliance", params=[
+                    {"name": "crqc_year", "in": "query", "schema": {"type": "integer", "default": 2035}},
+                    {"name": "eng_day_rate", "in": "query", "schema": {"type": "integer", "default": 1200}},
+                    {"name": "team_size", "in": "query", "schema": {"type": "integer", "default": 3}},
+                ]),
+            },
+            "/api/v1/compliance/evidence-pack.zip": {
+                "get": _op("Download 1-click FIPS 204 ML-DSA signed Regulatory Auditor Evidence Pack (.zip)", "Compliance"),
             },
         },
     }

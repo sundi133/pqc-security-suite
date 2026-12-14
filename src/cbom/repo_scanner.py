@@ -11,7 +11,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src.cbom import dependencies, outbound, semantic
+from src.cbom import binary_scanner, dependencies, outbound, semantic
 from src.cbom.ast_scanner import CryptoFinding, scan_python_source
 from src.cbom.polyglot_scanner import classify, scan_file, scan_python_pq
 from src.cbom.suppressions import apply_repo_policy, load_repo_policy
@@ -107,7 +107,22 @@ def scan_repository(root: str | Path, extra_skip: set[Path] | None = None,
                 pass
         lang = classify(path)
         if lang is None:
-            unsupported[path.suffix.lower() or "<none>"] += 1
+            suf = path.suffix.lower()
+            if suf in (".jar", ".war", ".ear", ".whl") and path.stat().st_size <= 10 * 1024 * 1024:
+                try:
+                    findings.extend(binary_scanner.scan_jar_or_zip_bytes(path.read_bytes(), rel))
+                    by_lang["binary-archive"] += 1
+                    continue
+                except OSError:
+                    pass
+            elif suf == ".sql" and path.stat().st_size <= MAX_FILE_BYTES:
+                try:
+                    findings.extend(binary_scanner.scan_data_at_rest_text(path.read_text(encoding="utf-8", errors="ignore"), rel))
+                    by_lang["data-at-rest"] += 1
+                    continue
+                except OSError:
+                    pass
+            unsupported[suf or "<none>"] += 1
             continue
         if path.stat().st_size > MAX_FILE_BYTES:
             too_large.append(rel)
