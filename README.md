@@ -2,7 +2,25 @@
 
 [![docker-build-and-test](https://github.com/sundi133/pqc-security-suite/actions/workflows/docker.yml/badge.svg)](https://github.com/sundi133/pqc-security-suite/actions/workflows/docker.yml)
 
-Autonomous Post-Quantum Cryptography (PQC) security suite: AST/KMS/K8s CycloneDX 1.7 CBOM discovery, hybrid ML-KEM/ML-DSA crypto-agility, sandboxed AI remediation, and ML-DSA signed audit proofs.
+Autonomous Post-Quantum Cryptography (PQC) security suite: AST/KMS/K8s CycloneDX 1.7 CBOM discovery, hybrid ML-KEM/ML-DSA crypto-agility, sandboxed AI remediation, ML-DSA signed audit proofs, continuous compliance scorecards, passive shadow-crypto telemetry, PQC canary rollout testing, and a unified Human + AI Agent Control Plane.
+
+> **New here?** Read the step-by-step **[Customer Onboarding & Operations Guide](docs/CUSTOMER-GUIDE.md)** (60-second Docker/Railway/K8s deploy, 6-tab Web Control Plane walkthrough, MCP/OpenAPI/`llms.txt` agent setup, and CI/CD gating).
+
+## Customer Quick Start (Humans & AI Agents)
+
+1. **Launch the 6-tab Control Plane** (100% air-gap / on-prem compatible shadcn/ui Zinc dashboard + REST API):
+   ```bash
+   docker run -d --name pqc-control-plane -p 8080:8080 \
+     -e PQC_WEB_SCAN_ROOT=/scan -v /path/to/your/repo:/scan:ro \
+     ghcr.io/sundi133/pqc-security-suite:latest \
+     python -m src.web --host 0.0.0.0 --port 8080
+   # Open http://localhost:8080
+   ```
+   - **Humans** use the 6 tabs: **Compliance** (NIST IR 8547, CNSA 2.0, EU DORA, PCI/HIPAA + ML-DSA quarterly attestations), **Live Endpoint** (TLS/STARTTLS/SSH/OIDC), **CBOM & Repo**, **Vendor Graph**, **Governance & Proofs** (waivers + audit trail + audit-pack verifier), and **Runtime & Rollout** (6-profile PQC Canary Matrix, Passive Shadow-Crypto Telemetry, and Managed Crypto-Agility zero-downtime key rotation/re-encryption).
+2. **Connect AI Agents** (Claude Desktop, Cursor, Antigravity, Codex, CI bots) to the **same live Control Plane**:
+   - **MCP Server (25 tools + 5 live resources):** `python -m src.mcp.pqc_mcp_server` (supports both local air-gap SQLite via `PQC_DB_PATH` and remote HTTPS via `PQC_CONTROL_PLANE_URL`).
+   - **Machine Discovery:** `GET /openapi.json` (OpenAPI 3.1), `GET /llms.txt`, and `GET /.well-known/mcp.json`.
+   - **Human-in-the-loop guardrail:** Agents can discover, fix in sandboxes, run canaries, rotate agility keys, and submit `pending` waivers, but cannot self-approve waivers (`403`) — human reviewers approve in the Governance UI and sign quarterly ML-DSA attestations.
 
 ## The agentic pipeline
 
@@ -347,25 +365,26 @@ python -m src.cbom . --out cbom.json --sarif pqc.sarif --baseline pqc-baseline.j
 Findings are matched by a line-independent fingerprint, so moving code does not create "new" findings.
 Exit code 1 means the gate failed; `::error file=…` lines annotate the PR.
 
-**7. Run the MCP server** (stdio) for Claude Desktop / Cursor; the client's model becomes the agent and calls
-`start_audit` → `discover` → … → `finalize` with the same guardrails:
+**7. Run the unified MCP server** (stdio — 25 tools + 5 live resources covering Stages 1–3) for Claude Desktop / Cursor / Antigravity. Supports both air-gapped local SQLite (`PQC_DB_PATH`) and remote Control Plane HTTPS (`PQC_CONTROL_PLANE_URL`):
 
 ```json
-{ "mcpServers": { "pqc": { "command": "docker", "args": ["run", "--rm", "-i",
+{ "mcpServers": { "pqc-security-suite": { "command": "docker", "args": ["run", "--rm", "-i",
+  "-e", "PQC_CONTROL_PLANE_URL=http://host.docker.internal:8080",
   "-v", "/path/to/repos:/repos:ro", "-v", "/path/to/audits:/audits",
   "ghcr.io/sundi133/pqc-security-suite:latest", "python", "-m", "src.mcp.pqc_mcp_server"] } } }
 ```
 
 **8. Agentic audit**: see [Run an agentic audit at a customer site](#run-an-agentic-audit-at-a-customer-site).
 
-**9. Launch the Web Control Plane & Public Endpoint Checker** (interactive dashboard + REST API):
+**9. Launch the Unified Control Plane (Web UI + REST API + Agent Discovery)**:
 
 ```bash
 TARGET_REPO=/path/to/your/repo docker compose --profile web up --build
-# Open http://localhost:8080
+# Human Web UI:     http://localhost:8080
+# Agent Discovery:  http://localhost:8080/openapi.json  |  /llms.txt  |  /.well-known/mcp.json
 ```
 
-REST API endpoints (`/api/v1/health`, `POST /api/v1/probe`, `POST /api/v1/scan`, `POST /api/v1/cbom/analyze`, `POST /api/v1/verify`) enforce SSRF private-IP protection by default (set `PQC_WEB_ALLOW_PRIVATE=true` inside a VPC, `PQC_WEB_ALLOWED_HOSTS` to restrict targets, and `PQC_WEB_API_KEY` to require Bearer / `X-API-Key` auth). Kubernetes VPC manifests live in `deploy/k8s/`.
+All `/api/v1/*` endpoints enforce SSRF private-IP protection by default (set `PQC_WEB_ALLOW_PRIVATE=true` inside a VPC, `PQC_WEB_ALLOWED_HOSTS` to restrict targets, and `PQC_WEB_API_KEY` to require Bearer / `X-API-Key` auth). Kubernetes VPC manifests (Control Plane, Audit CronJob, and Passive Shadow-Crypto Sensor DaemonSet) live in `deploy/k8s/`, and Railway cloud deployment is preconfigured in `railway.json`. See [docs/CUSTOMER-GUIDE.md](docs/CUSTOMER-GUIDE.md) for the complete walkthrough.
 
 ## Configuration
 
@@ -376,6 +395,8 @@ REST API endpoints (`/api/v1/health`, `POST /api/v1/probe`, `POST /api/v1/scan`,
 - `PQC_SIGNING_KEY` sets the default `--signing-key` path; set `PQC_SIGNING_KEY_PASSPHRASE` to encrypt persistent ML-DSA signing keys at rest (`scrypt` + `AES-256-GCM`).
 - `PQC_CRQC_YEAR` (default `2035`, the NIST IR 8547 disallow date) is the quantum horizon used for Mosca timelines.
 - `PQC_LLM_BASE_URL`, `PQC_LLM_API_KEY` configure the `self-hosted` provider.
+- `PQC_DB_PATH` sets the SQLite persistence path for the Control Plane & local MCP server (default `/tmp/pqc-platform.db`).
 - `PQC_WEB_API_KEY`, `PQC_WEB_ALLOW_PRIVATE`, `PQC_WEB_ALLOWED_HOSTS`, `PQC_WEB_SCAN_ROOT` configure the Web Control Plane (`python -m src.web`).
+- `PQC_CONTROL_PLANE_URL`, `PQC_MCP_ACTOR_NAME` connect the MCP server (`python -m src.mcp.pqc_mcp_server`) to a remote Control Plane with attributed audit logging.
 
 CI (`.github/workflows/docker.yml`) builds and tests on both `linux/amd64` and `linux/arm64` on every push, every PR, and once a week to catch upstream breakage.
