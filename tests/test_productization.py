@@ -181,8 +181,8 @@ def test_pkcs12_and_openssh_key_disk_discovery(tmp_path):
 
 
 # --------------------------------------------------------------------------- Web Control Plane & REST API
-def test_web_dashboard_health_and_auth(monkeypatch):
-    client = TestClient(web_mod.create_app())
+def test_web_dashboard_health_and_auth(tmp_path, monkeypatch):
+    client = TestClient(web_mod.create_app(tmp_path / "pqc.db"))
     r = client.get("/")
     assert r.status_code == 200 and "PQC Security Suite" in r.text
     h = client.get("/api/v1/health")
@@ -196,8 +196,8 @@ def test_web_dashboard_health_and_auth(monkeypatch):
                        headers={"Authorization": "Bearer super-secret-token"}).status_code == 200
 
 
-def test_web_probe_ssrf_allowlist_and_grading(monkeypatch):
-    client = TestClient(web_mod.create_app())
+def test_web_probe_ssrf_allowlist_and_grading(tmp_path, monkeypatch):
+    client = TestClient(web_mod.create_app(tmp_path / "pqc.db"))
     monkeypatch.delenv("PQC_WEB_API_KEY", raising=False)
     monkeypatch.delenv("PQC_WEB_ALLOW_PRIVATE", raising=False)
     monkeypatch.delenv("PQC_WEB_ALLOWED_HOSTS", raising=False)
@@ -227,7 +227,7 @@ def test_web_probe_ssrf_allowlist_and_grading(monkeypatch):
 
 
 def test_web_scan_cbom_analyze_and_verify_pack(tmp_path, monkeypatch):
-    client = TestClient(web_mod.create_app())
+    client = TestClient(web_mod.create_app(tmp_path / "pqc.db"))
     monkeypatch.delenv("PQC_WEB_API_KEY", raising=False)
     monkeypatch.delenv("PQC_WEB_SCAN_ROOT", raising=False)
     assert client.post("/api/v1/scan", json={}).status_code == 403
