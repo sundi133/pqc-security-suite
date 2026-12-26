@@ -384,7 +384,7 @@ TARGET_REPO=/path/to/your/repo docker compose --profile web up --build
 # Agent Discovery:  http://localhost:8080/openapi.json  |  /llms.txt  |  /.well-known/mcp.json
 ```
 
-All `/api/v1/*` endpoints enforce SSRF private-IP protection by default (set `PQC_WEB_ALLOW_PRIVATE=true` inside a VPC, `PQC_WEB_ALLOWED_HOSTS` to restrict targets, and `PQC_WEB_API_KEY` to require Bearer / `X-API-Key` auth). Kubernetes VPC manifests (Control Plane, Audit CronJob, and Passive Shadow-Crypto Sensor DaemonSet) live in `deploy/k8s/`, and Railway cloud deployment is preconfigured in `railway.json`. See [docs/CUSTOMER-GUIDE.md](docs/CUSTOMER-GUIDE.md) for the complete walkthrough.
+All `/api/v1/*` endpoints enforce SSRF private-IP protection by default (set `PQC_WEB_ALLOW_PRIVATE=true` inside a VPC, `PQC_WEB_ALLOWED_HOSTS` to restrict targets, and `PQC_WEB_API_KEY` to require Bearer / `X-API-Key` auth). Kubernetes VPC manifests (Control Plane, Audit CronJob, and Passive Shadow-Crypto Sensor DaemonSet) live in `deploy/k8s/`, and Railway cloud deployment is preconfigured in `railway.json`. For one shared deployment serving many customer organizations (Postgres, per-org isolation, org API keys, invitations), see [docs/MULTI-TENANT-SAAS.md](docs/MULTI-TENANT-SAAS.md). See [docs/CUSTOMER-GUIDE.md](docs/CUSTOMER-GUIDE.md) for the complete walkthrough.
 
 ## Configuration
 

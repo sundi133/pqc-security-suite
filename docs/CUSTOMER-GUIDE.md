@@ -51,6 +51,11 @@ Open **`http://localhost:8080`** (omit `PQC_WEB_API_KEY` for local unauthenticat
    - `PQC_SIGNING_KEY=/data/prover.key` and `PQC_SIGNING_KEY_PASSPHRASE=<passphrase>` (optional, for persistent ML-DSA signing identity across restarts)
 3. Open your Railway HTTPS URL.
 
+**Shared multi-tenant SaaS on Railway:** one deployment serving many customer organizations
+(Railway Postgres, per-org isolation, org API keys, invitations, platform operator API). Set
+`PQC_MULTI_TENANT=true` and `DATABASE_URL=${{Postgres.DATABASE_URL}}`; see
+[MULTI-TENANT-SAAS.md](MULTI-TENANT-SAAS.md) for the full setup.
+
 ### Option C — Enterprise VPC / Air-Gapped Kubernetes
 Deploy the hardened, non-root Control Plane, scheduled audit CronJob, and optional passive Shadow-Crypto Sensor DaemonSet:
 ```bash
@@ -215,6 +220,11 @@ curl -X POST "https://your-pqc-control-plane/api/v1/cbom/analyze?save=true&repo=
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `PQC_DB_PATH` | `/tmp/pqc-platform.db` | Persistent SQLite path (mount a PVC/volume in production) |
+| `DATABASE_URL` | *(unset)* | Postgres URL (e.g. Railway `${{Postgres.DATABASE_URL}}`); overrides `PQC_DB_PATH` |
+| `PQC_MULTI_TENANT` | `false` | Shared SaaS mode: per-organization isolation, sign-up creates an org, org API keys ([guide](MULTI-TENANT-SAAS.md)) |
+| `PQC_PLATFORM_ADMIN_KEY` | *(unset)* | Platform-operator key for `/api/v1/platform/orgs` (list, suspend or delete orgs; no tenant data access) |
+| `PQC_ORG_RATE_LIMIT_PER_MIN` | `60` | Multi-tenant per-org limit on mutating operator calls (`0` disables) |
+| `PQC_OIDC_ORG_CLAIM` | `org` | Multi-tenant: JWT claim naming the organization slug |
 | `PQC_WEB_API_KEY` | *(unset)* | Protects all `/api/v1/*` routes with admin `Bearer` or `X-API-Key` auth |
 | `PQC_RBAC_KEYS` | *(unset)* | Multi-role API keys (`token:role:name,...` or JSON list) with `viewer`/`operator`/`approver`/`admin` RBAC |
 | `PQC_OIDC_JWKS_URL` | *(unset)* | OIDC JWKS URL (Okta / Entra ID / Auth0 / Keycloak) for RS256/ES256 JWT auth (`PQC_OIDC_ISSUER`, `PQC_OIDC_AUDIENCE`, `PQC_OIDC_ROLE_CLAIM`) |

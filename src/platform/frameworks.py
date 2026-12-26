@@ -308,6 +308,14 @@ def create_signed_attestation(
     pk, sk, persistence = load_or_create_signing_key(key_path, engine.sig_alg)
     pk_sha = hashlib.sha256(pk).hexdigest()
 
+    tenant = None
+    if getattr(store, "multi_tenant", False) and getattr(store, "org_id", None):
+        # Shared SaaS signer: bind the statement to the tenant's registered identity so one
+        # organization cannot issue an attestation in another organization's name.
+        org = store.get_organization(store.org_id) or {}
+        org_name = org.get("name") or org_name
+        tenant = {"org_id": store.org_id, "slug": org.get("slug", "")}
+
     payload = {
         "attestation_version": "1.0",
         "issued_at": now.isoformat(),
@@ -325,6 +333,8 @@ def create_signed_attestation(
             "key_persistence": persistence,
         },
     }
+    if tenant is not None:
+        payload["tenant"] = tenant
     payload_bytes = json.dumps(payload, sort_keys=True, indent=2).encode("utf-8")
     with oqs.Signature(_oqs_sig_name(engine.sig_alg), sk) as s:
         sig = s.sign(payload_bytes)

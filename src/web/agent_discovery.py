@@ -312,6 +312,40 @@ def build_openapi_spec(base_url: str) -> dict:
                     {"name": "webhook_id", "in": "path", "required": True, "schema": {"type": "string"}},
                 ]),
             },
+            "/api/v1/org": {
+                "get": _op("Current organization (tenant) and its settings", "Organizations"),
+                "patch": _op("Update organization name/settings: allowed_hosts, trust_public, trust_org_name, github_webhook_secret (admin)", "Organizations", req_schema={
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "settings": {"type": "object"}},
+                }),
+            },
+            "/api/v1/org/api-keys": {
+                "get": _op("List organization API keys (admin)", "Organizations"),
+                "post": _op("Create an org-scoped API key; raw key returned once (admin)", "Organizations", req_schema={
+                    "type": "object", "required": ["name"],
+                    "properties": {"name": {"type": "string"}, "role": {"type": "string", "enum": ["viewer", "operator", "approver", "admin"]}},
+                }),
+            },
+            "/api/v1/org/api-keys/{key_id}": {
+                "delete": _op("Revoke an organization API key (admin)", "Organizations", params=[{"name": "key_id", "in": "path", "required": True, "schema": {"type": "string"}}]),
+            },
+            "/api/v1/org/invitations": {
+                "get": _op("List member invitations (admin)", "Organizations"),
+                "post": _op("Invite a member by email; accept_url returned once (admin)", "Organizations", req_schema={
+                    "type": "object", "required": ["email"],
+                    "properties": {"email": {"type": "string"}, "role": {"type": "string", "enum": ["viewer", "operator", "approver", "admin"]}},
+                }),
+            },
+            "/api/v1/org/invitations/{invitation_id}": {
+                "delete": _op("Revoke a pending invitation (admin)", "Organizations", params=[{"name": "invitation_id", "in": "path", "required": True, "schema": {"type": "string"}}]),
+            },
+            "/api/v1/platform/orgs": {
+                "get": _op("Platform operator: list organizations (PQC_PLATFORM_ADMIN_KEY)", "Platform"),
+            },
+            "/api/v1/platform/orgs/{org_id}": {
+                "patch": _op("Platform operator: suspend or reactivate an organization", "Platform", params=[{"name": "org_id", "in": "path", "required": True, "schema": {"type": "string"}}]),
+                "delete": _op("Platform operator: permanently delete an organization (?confirm=<slug>)", "Platform", params=[{"name": "org_id", "in": "path", "required": True, "schema": {"type": "string"}}]),
+            },
             "/trust": {
                 "get": _op("Public Verifiable PQC Trust Center page (HTML)", "Trust Center", secured=False),
             },
