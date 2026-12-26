@@ -208,7 +208,7 @@ def test_web_probe_ssrf_allowlist_and_grading(tmp_path, monkeypatch):
         assert r.status_code == 403 and "private" in r.json()["error"].lower() or "internal" in r.json()["error"].lower()
 
     # Mock probe for public host
-    monkeypatch.setattr(web_mod, "_check_probe_policy", lambda host: None)
+    monkeypatch.setattr(web_mod, "_check_probe_policy", lambda host, *_a: None)
     monkeypatch.setattr(web_mod, "probe_endpoint_pqc", lambda *a, **kw: {
         "target": "example.com:443", "protocol": "tls", "verdict": "PQC_HYBRID_READY",
         "key_exchange": "X25519MLKEM768", "cipher": "TLS_AES_256_GCM_SHA384",

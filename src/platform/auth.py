@@ -9,6 +9,14 @@ Supports three enterprise modes (100% backwards-compatible with PQC_WEB_API_KEY)
        validates `exp`, `nbf`, `iss` (`PQC_OIDC_ISSUER`), and `aud` (`PQC_OIDC_AUDIENCE`),
        and maps IdP group/role claims (`PQC_OIDC_ROLE_CLAIM`) to Control Plane RBAC roles.
   3. Legacy single-key admin mode (`PQC_WEB_API_KEY`): maps to `admin`.
+  4. Org-scoped API keys (`pqc_...`, created in the UI or via /api/v1/org/api-keys): hashed at rest,
+     bound to exactly one organization.
+
+Multi-tenant SaaS mode (`PQC_MULTI_TENANT=true`): every Principal is bound to one organization.
+Sessions and org API keys carry their org; deployment-wide env keys (`PQC_WEB_API_KEY`,
+`PQC_RBAC_KEYS`) no longer grant tenant access, OIDC tokens must carry an org claim
+(`PQC_OIDC_ORG_CLAIM`, default `org`) naming an organization slug, open mode is disabled,
+and `PQC_PLATFORM_ADMIN_KEY` authenticates the platform operator (no tenant data access).
 
 RBAC role hierarchy:
   viewer (1)   -> read compliance, CBOMs, vendors, waivers, flows, activity
@@ -25,6 +33,8 @@ import os
 import time
 import urllib.request
 from dataclasses import dataclass
+
+from src.platform.tenancy import DEFAULT_ORG, multi_tenant_enabled
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -49,8 +59,15 @@ class Principal:
     actor_type: str = "human"
     channel: str = "api"
     email: str = ""
+    org_id: str | None = DEFAULT_ORG
+    org_name: str = ""
+    org_slug: str = ""
+    user_id: str = ""
+    platform_admin: bool = False
 
     def has_role(self, min_role: str) -> bool:
+        if self.org_id is None:  # platform operator: no tenant role
+            return False
         return ROLE_LEVEL.get(self.role, 0) >= ROLE_LEVEL.get(min_role, 99)
 
     def to_dict(self) -> dict:
@@ -61,6 +78,8 @@ class Principal:
             "actor_type": self.actor_type,
             "channel": self.channel,
             "email": self.email,
+            "org": {"id": self.org_id, "name": self.org_name, "slug": self.org_slug} if self.org_id else None,
+            "platform_admin": self.platform_admin,
             "permissions": {
                 "read": self.has_role("viewer"),
                 "operate": self.has_role("operator"),
@@ -258,6 +277,8 @@ def signup_allowed() -> bool:
 
 
 def auth_required(store=None) -> bool:
+    if multi_tenant_enabled():
+        return True
     if auth_configured():
         return True
     if os.environ.get("PQC_AUTH_REQUIRED", "").strip().lower() in ("1", "true", "yes"):
@@ -281,11 +302,64 @@ def _header_actor(request) -> tuple[str, str, str]:
     return "human", raw_name or ("web-user" if ch == "ui" else "api-user"), ch
 
 
+def _platform_admin_key_matches(token: str) -> bool:
+    key = os.environ.get("PQC_PLATFORM_ADMIN_KEY", "").strip()
+    return bool(key) and hmac.compare_digest(token, key)
+
+
+def _oidc_org(claims: dict, store) -> dict | None:
+    claim_name = os.environ.get("PQC_OIDC_ORG_CLAIM", "org").strip() or "org"
+    raw = claims.get(claim_name)
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    if not raw or store is None:
+        return None
+    org = store.get_organization_by_slug(str(raw)) or store.get_organization(str(raw))
+    if org is None or org.get("status") != "active":
+        return None
+    return org
+
+
 def validate_raw_token(token: str, *, actor_type: str = "human", actor_name: str = "api-user",
-                       channel: str = "api", header_name: str = "") -> tuple[Principal | None, str | None]:
-    """Validate an RBAC API key, legacy PQC_WEB_API_KEY, or OIDC JWT."""
+                       channel: str = "api", header_name: str = "", store=None) -> tuple[Principal | None, str | None]:
+    """Validate an org API key, platform admin key, RBAC API key, legacy PQC_WEB_API_KEY, or OIDC JWT."""
     if not token:
         return None, "Missing token."
+    multi = multi_tenant_enabled()
+
+    # 0a. Org-scoped API keys (hashed at rest, bound to exactly one organization)
+    if store is not None and token.startswith("pqc_"):
+        rec = store.resolve_api_key(token)
+        if rec is not None:
+            return Principal(
+                name=header_name or rec["name"], role=rec["role"], auth_mode="org_api_key",
+                actor_type=actor_type, channel=channel, org_id=rec["org_id"],
+                org_name=rec["org_name"], org_slug=rec["org_slug"],
+            ), None
+
+    # 0b. Platform operator key: manages organizations, never reads tenant data
+    if _platform_admin_key_matches(token):
+        return Principal(
+            name=header_name or "platform-admin", role="viewer", auth_mode="platform_admin",
+            actor_type=actor_type, channel=channel, org_id=None, platform_admin=True,
+        ), None
+
+    if multi:
+        # Deployment-wide env keys would cross tenants; only OIDC with an org claim remains.
+        if os.environ.get("PQC_OIDC_JWKS_URL", "").strip() or os.environ.get("PQC_OIDC_PUBLIC_KEY_PEM", "").strip():
+            claims, err = verify_oidc_jwt(token)
+            if claims is None:
+                return None, f"Unauthorized OIDC token: {err}"
+            org = _oidc_org(claims, store)
+            if org is None:
+                return None, "Unauthorized: OIDC token does not name an active organization."
+            email = str(claims.get("email") or "")
+            sub = str(claims.get("preferred_username") or email or claims.get("sub") or actor_name)
+            return Principal(
+                name=sub, role=_map_oidc_role(claims), auth_mode="oidc_jwt", actor_type=actor_type,
+                channel=channel, email=email, org_id=org["id"], org_name=org["name"], org_slug=org["slug"],
+            ), None
+        return None, "Unauthorized: invalid credentials (use an organization API key or sign in)."
 
     # 1. Multi-role RBAC API keys
     for key_val, role, key_name in _parse_rbac_keys():
@@ -330,6 +404,10 @@ def authenticate_request(request, store=None) -> tuple[Principal | None, str | N
                     actor_type="human",
                     channel="ui",
                     email=user["email"],
+                    org_id=user["org_id"],
+                    org_name=user.get("org_name", ""),
+                    org_slug=user.get("org_slug", ""),
+                    user_id=user["id"],
                 ), None
 
     # 2. Header Bearer / X-API-Key OR browser token cookie
@@ -353,6 +431,7 @@ def authenticate_request(request, store=None) -> tuple[Principal | None, str | N
             actor_name=aname,
             channel="ui" if from_cookie else ach,
             header_name=request.headers.get("x-actor-name", "").strip(),
+            store=store,
         )
         if p is not None:
             return p, None
@@ -372,6 +451,8 @@ def check_rbac(request, min_role: str = "viewer", store=None) -> tuple[Principal
     principal, err = authenticate_request(request, store=store)
     if err or principal is None:
         return None, ({"error": err or "Unauthorized"}, 401)
+    if principal.org_id is None:
+        return None, ({"error": "Forbidden: platform operator credentials cannot access tenant data."}, 403)
     if not principal.has_role(min_role):
         return None, (
             {
@@ -383,3 +464,15 @@ def check_rbac(request, min_role: str = "viewer", store=None) -> tuple[Principal
             403,
         )
     return principal, None
+
+
+def check_platform_admin(request, store=None) -> tuple[Principal | None, tuple[dict, int] | None]:
+    """Platform-operator endpoints: `PQC_PLATFORM_ADMIN_KEY`, or (single-tenant) a default-org admin."""
+    principal, err = authenticate_request(request, store=store)
+    if err or principal is None:
+        return None, ({"error": err or "Unauthorized"}, 401)
+    if principal.platform_admin:
+        return principal, None
+    if not multi_tenant_enabled() and principal.org_id == DEFAULT_ORG and principal.has_role("admin"):
+        return principal, None
+    return None, ({"error": "Forbidden: platform operator credentials required."}, 403)

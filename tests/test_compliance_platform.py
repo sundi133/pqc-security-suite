@@ -50,7 +50,7 @@ def test_vendor_graph_seeding_linking_and_probing(tmp_path, monkeypatch):
     app = web_mod.create_app(tmp_path / "pqc.db")
     client = TestClient(app)
     monkeypatch.delenv("PQC_WEB_API_KEY", raising=False)
-    monkeypatch.setattr(web_mod, "_check_probe_policy", lambda host: None)
+    monkeypatch.setattr(web_mod, "_check_probe_policy", lambda host, *_a: None)
     monkeypatch.setattr(web_mod, "probe_endpoint_pqc", lambda *a, **kw: {
         "target": "api.stripe.com:443", "protocol": "tls", "verdict": "PQC_HYBRID_READY",
         "key_exchange": "X25519MLKEM768", "cipher": "TLS_AES_256_GCM_SHA384",
@@ -74,7 +74,7 @@ def test_multi_framework_compliance_and_signed_attestations(tmp_path, monkeypatc
     client = TestClient(app)
     monkeypatch.delenv("PQC_WEB_API_KEY", raising=False)
     monkeypatch.setenv("PQC_WEB_SCAN_ROOT", str(repo))
-    monkeypatch.setattr(web_mod, "_check_probe_policy", lambda host: None)
+    monkeypatch.setattr(web_mod, "_check_probe_policy", lambda host, *_a: None)
     monkeypatch.setattr(web_mod, "probe_endpoint_pqc", lambda *a, **kw: {
         "target": "api.acme.com:443", "protocol": "tls", "verdict": "PQC_HYBRID_READY",
         "key_exchange": "X25519MLKEM768", "cipher": "TLS_AES_256_GCM_SHA384",

@@ -1058,6 +1058,41 @@ DASHBOARD_HTML = r"""<!doctype html>
             </div>
           </div>
         </div>
+
+        <div class="card" id="org-card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Organization, API Keys &amp; Invitations</h2>
+              <p class="card-desc" id="org-desc">Your workspace identity. Org API keys (<code>pqc_…</code>) authenticate CI, MCP and sensors to this organization only; they are hashed at rest and shown once.</p>
+            </div>
+            <span class="badge badge-mono" id="org-badge">workspace</span>
+          </div>
+          <div class="card-content">
+            <div id="org-msg"></div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px">
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px"><input type="checkbox" id="org-trust-public" onchange="saveOrgTrust()" /> Publish Trust Center</label>
+              <a class="btn btn-outline btn-sm" id="org-trust-link" href="/trust" target="_blank">Open Trust Center</a>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+              <input id="key-name" class="input" style="max-width:200px" placeholder="Key name (e.g. github-ci)" />
+              <select id="key-role" class="select" style="width:120px"><option>viewer</option><option selected>operator</option><option>approver</option><option>admin</option></select>
+              <button class="btn btn-primary btn-sm" onclick="createOrgKey()">Create API Key</button>
+            </div>
+            <div class="table-wrap" style="margin-bottom:16px"><table>
+              <thead><tr><th>Name</th><th>Prefix</th><th>Role</th><th>Last used</th><th></th></tr></thead>
+              <tbody id="keys-tbody"><tr><td colspan="5" class="cell-muted">No API keys yet.</td></tr></tbody>
+            </table></div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+              <input id="inv-email" class="input" type="email" style="max-width:240px" placeholder="teammate@company.com" />
+              <select id="inv-role" class="select" style="width:120px"><option>viewer</option><option selected>operator</option><option>approver</option><option>admin</option></select>
+              <button class="btn btn-primary btn-sm" onclick="createInvite()">Invite Member</button>
+            </div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Email</th><th>Role</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+              <tbody id="inv-tbody"><tr><td colspan="5" class="cell-muted">No invitations.</td></tr></tbody>
+            </table></div>
+          </div>
+        </div>
       </section>
     </main>
   </div>
@@ -1119,7 +1154,7 @@ function navigate(view, updateHash = true) {
   if (view === 'agility') loadAgility();
   if (view === 'governance') { loadWaivers(); loadAttestations(); }
   if (view === 'agents') { renderMcpSnippet(); loadActivity(activityActorFilter); }
-  if (view === 'webhooks') { loadWebhooks(); loadUsers(); }
+  if (view === 'webhooks') { loadWebhooks(); loadUsers(); loadOrg(); }
 }
 
 function showSubtab(group, paneId, btn) {
@@ -1193,11 +1228,87 @@ async function loadCurrentUser() {
             <span class="badge badge-mono badge-info" style="padding:1px 5px;font-size:10px">${esc(p.role)}</span>
             <span style="font-size:11px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.email || p.auth_mode)}</span>
           </div>
+          ${(d.orgs || []).length > 1
+            ? `<select class="select" style="height:26px;font-size:11px;margin-top:4px;width:100%" onchange="switchOrg(this.value)">${d.orgs.map(o => `<option value="${esc(o.org_id)}" ${p.org && o.org_id === p.org.id ? 'selected' : ''}>${esc(o.org_name)}</option>`).join('')}</select>`
+            : (p.org && d.multi_tenant ? `<div style="font-size:11px;color:var(--muted-foreground);margin-top:2px">${esc(p.org.name)}</div>` : '')}
         </div>
         <button class="btn btn-outline btn-sm" onclick="doSignOut()" title="Sign out">Out</button>
       </div>`;
     }
   } catch {}
+}
+
+// ------------------------------------------------------------------ ORGANIZATION (tenant self-service)
+let ORG = null;
+function orgMsg(html, ok) {
+  const el = document.getElementById('org-msg');
+  if (el) el.innerHTML = html ? `<div class="alert ${ok ? 'alert-ok' : 'alert-err'}" style="margin-top:0;margin-bottom:10px">${html}</div>` : '';
+}
+async function loadOrg() {
+  try {
+    const r = await fetch('/api/v1/org');
+    if (!r.ok) return;
+    const d = await r.json();
+    ORG = d.org;
+    document.getElementById('org-badge').textContent = `${ORG.name} · ${ORG.slug}`;
+    const tp = document.getElementById('org-trust-public');
+    tp.checked = !!(ORG.settings || {}).trust_public;
+    document.getElementById('org-trust-link').href = d.multi_tenant ? `/trust?org=${encodeURIComponent(ORG.slug)}` : '/trust';
+    const [k, i] = await Promise.all([fetch('/api/v1/org/api-keys'), fetch('/api/v1/org/invitations')]);
+    if (k.status === 403) { tp.disabled = true; return; }
+    const keys = (await k.json()).api_keys || [];
+    document.getElementById('keys-tbody').innerHTML = keys.length ? keys.map(x => `<tr>
+      <td class="nowrap"><strong>${esc(x.name)}</strong></td><td><code>${esc(x.prefix)}…</code></td>
+      <td><span class="badge badge-mono">${esc(x.role)}</span></td>
+      <td class="nowrap cell-muted">${x.last_used_at ? esc(x.last_used_at.slice(0,19).replace('T',' ')) + 'Z' : 'never'}</td>
+      <td>${x.revoked ? '<span class="badge badge-err">revoked</span>' : `<button class="btn btn-outline btn-sm" onclick="revokeOrgKey('${esc(x.id)}')">Revoke</button>`}</td>
+    </tr>`).join('') : '<tr><td colspan="5" class="cell-muted">No API keys yet.</td></tr>';
+    const invs = (await i.json()).invitations || [];
+    document.getElementById('inv-tbody').innerHTML = invs.length ? invs.map(x => `<tr>
+      <td><code>${esc(x.email)}</code></td><td><span class="badge badge-mono">${esc(x.role)}</span></td>
+      <td class="nowrap cell-muted">${esc(x.expires_at.slice(0,10))}</td>
+      <td>${x.accepted_at ? '<span class="badge badge-ok">joined</span>' : '<span class="badge">pending</span>'}</td>
+      <td>${x.accepted_at ? '' : `<button class="btn btn-outline btn-sm" onclick="revokeInvite('${esc(x.id)}')">Revoke</button>`}</td>
+    </tr>`).join('') : '<tr><td colspan="5" class="cell-muted">No invitations.</td></tr>';
+  } catch (e) { orgMsg(esc(e.message)); }
+}
+async function saveOrgTrust() {
+  const on = document.getElementById('org-trust-public').checked;
+  const r = await fetch('/api/v1/org', { method: 'PATCH', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ settings: { trust_public: on } }) });
+  const d = await r.json();
+  orgMsg(r.ok ? `Trust Center is now <strong>${on ? 'public' : 'private'}</strong>.` : esc(d.error), r.ok);
+}
+async function createOrgKey() {
+  const r = await fetch('/api/v1/org/api-keys', { method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ name: document.getElementById('key-name').value, role: document.getElementById('key-role').value }) });
+  const d = await r.json();
+  if (!r.ok) { orgMsg(esc(d.error)); return; }
+  orgMsg(`New key (copy it now, it will not be shown again): <code style="user-select:all">${esc(d.api_key.key)}</code>`, true);
+  document.getElementById('key-name').value = '';
+  loadOrg().then(() => orgMsg(`New key (copy it now, it will not be shown again): <code style="user-select:all">${esc(d.api_key.key)}</code>`, true));
+}
+async function revokeOrgKey(id) {
+  await fetch(`/api/v1/org/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  loadOrg();
+}
+async function createInvite() {
+  const r = await fetch('/api/v1/org/invitations', { method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ email: document.getElementById('inv-email').value, role: document.getElementById('inv-role').value }) });
+  const d = await r.json();
+  if (!r.ok) { orgMsg(esc(d.error)); return; }
+  const link = `Invitation link for <code>${esc(d.invitation.email)}</code> (shown once): <code style="user-select:all">${esc(d.invitation.accept_url)}</code>`;
+  document.getElementById('inv-email').value = '';
+  loadOrg().then(() => orgMsg(link, true));
+}
+async function revokeInvite(id) {
+  await fetch(`/api/v1/org/invitations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  loadOrg();
+}
+async function switchOrg(orgId) {
+  const r = await fetch('/api/v1/auth/switch-org', { method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ org_id: orgId }) });
+  if (r.ok) window.location.reload();
 }
 
 async function doSignOut() {

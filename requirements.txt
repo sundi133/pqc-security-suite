@@ -12,6 +12,7 @@ mcp>=2.0.0,<3                 # 2.3.0
 google-genai>=1.0.0,<4        # 3.7.0
 anthropic>=2.17.0,<3          # Claude provider
 openai>=3.65.0,<4             # OpenRouter provider (OpenAI-compatible API)
+psycopg[binary,pool]>=3.2,<4  # 3.3.11 — Postgres backend for shared multi-tenant SaaS (DATABASE_URL)
 # Semantic discovery: real parsers for non-Python languages (binary wheels for amd64 + arm64)
 tree-sitter==0.27.0
 tree-sitter-java==0.23.5

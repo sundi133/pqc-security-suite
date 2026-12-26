@@ -1,8 +1,24 @@
 """Self-contained shadcn/ui Zinc Sign In / Create Account / SSO Token page (100% air-gap ready)."""
 from __future__ import annotations
 
+import html
 
-def render_login_html(*, first_run: bool, allow_signup: bool, default_tab: str = "signin") -> str:
+
+def render_login_html(*, first_run: bool, allow_signup: bool, default_tab: str = "signin",
+                      multi_tenant: bool = False, invite_token: str = "") -> str:
+    invite_token = (invite_token or "").strip()[:200]
+    if invite_token:
+        default_tab = "signup"
+    invite_field = f'<input id="su-invite" type="hidden" value="{html.escape(invite_token, quote=True)}" />'
+    invite_banner = (
+        '<div class="notice">You were invited to join an organization — create your account with the invited email.</div>'
+        if invite_token else ""
+    )
+    org_field = (
+        '<div class="field"><label class="label" for="su-org">Organization name</label>'
+        '<input id="su-org" class="input" type="text" placeholder="Acme Corp" autocomplete="organization" /></div>'
+        if multi_tenant and not invite_token else '<input id="su-org" type="hidden" value="" />'
+    )
     init_tab = "signup" if (default_tab == "signup" and allow_signup) or (first_run and allow_signup and default_tab != "signin") else "signin"
     first_banner = (
         '<div class="notice">First-time workspace setup — the first account created automatically becomes <strong>Admin</strong>.</div>'
@@ -17,8 +33,11 @@ def render_login_html(*, first_run: bool, allow_signup: bool, default_tab: str =
     signup_pane = (
         f"""<form id="pane-signup" class="pane {"active" if init_tab=="signup" else ""}" onsubmit="doSignup(event)">
           {first_banner}
+          {invite_banner}
+          {invite_field}
           <div class="field"><label class="label" for="su-name">Full name</label><input id="su-name" class="input" type="text" required placeholder="Jane Doe" autocomplete="name" /></div>
           <div class="field"><label class="label" for="su-email">Work email</label><input id="su-email" class="input" type="email" required placeholder="jane@company.com" autocomplete="email" /></div>
+          {org_field}
           <div class="field"><label class="label" for="su-pass">Password (min 8 chars)</label><input id="su-pass" class="input" type="password" required minlength="8" placeholder="••••••••" autocomplete="new-password" /></div>
           <button id="su-btn" class="btn btn-primary" type="submit">{'Create Admin Account' if first_run else 'Create Account'}</button>
         </form>"""
@@ -190,6 +209,8 @@ async function doSignup(e) {{
       body: JSON.stringify({{
         name: document.getElementById('su-name').value,
         email: document.getElementById('su-email').value,
+        org_name: document.getElementById('su-org').value,
+        invite_token: document.getElementById('su-invite').value,
         password: document.getElementById('su-pass').value,
       }}),
     }});

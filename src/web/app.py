@@ -2,6 +2,10 @@
 
 Environment configuration:
   PQC_DB_PATH             SQLite database path (default /tmp/pqc-platform.db)
+  DATABASE_URL            Postgres URL (shared multi-tenant SaaS); overrides PQC_DB_PATH
+  PQC_MULTI_TENANT        "true" = shared SaaS: per-organization isolation, sign-up creates an org
+  PQC_PLATFORM_ADMIN_KEY  Platform-operator key for /api/v1/platform/* (multi-tenant)
+  PQC_ORG_RATE_LIMIT_PER_MIN  Per-org limit on mutating operator calls (default 60; 0 disables)
   PQC_WEB_API_KEY         Optional bearer / X-API-Key secret protecting /api/v1/*
   PQC_WEB_ALLOW_PRIVATE   Set "true" to allow probing private/loopback/RFC1918 IPs (VPC deployments)
   PQC_WEB_ALLOWED_HOSTS   Optional comma-separated host allowlist (supports *.domain wildcards)
@@ -42,6 +46,7 @@ from src.platform.auth import (
     auth_configured,
     auth_required,
     authenticate_request,
+    check_platform_admin,
     check_rbac,
     signup_allowed,
     validate_raw_token,
@@ -61,6 +66,7 @@ from src.platform.git_automation import (
 )
 from src.platform.monitor import run_drift_check
 from src.platform.store import PlatformStore
+from src.platform.tenancy import DEFAULT_ORG, RateLimiter, multi_tenant_enabled
 from src.redteam.findings import endpoint_findings
 from src.redteam.identity_probe import probe_identity
 from src.redteam.ssh_probe import probe_ssh_kex
@@ -94,20 +100,54 @@ from src.web.ui import DASHBOARD_HTML
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
-def _store(request: Request) -> PlatformStore:
+def _base_store(request: Request) -> PlatformStore:
     st = getattr(request.app.state, "store", None)
     if st is None:
         st = PlatformStore()
+        if st.multi_tenant:
+            st = st.unscoped()
         request.app.state.store = st
     return st
 
 
+def _store(request: Request) -> PlatformStore:
+    """The store bound to the authenticated principal's organization.
+
+    Before authentication (or for the platform operator) a multi-tenant deployment returns an
+    unscoped store, which raises on any tenant data access: handlers fail closed, never open.
+    """
+    base = _base_store(request)
+    principal = getattr(request.state, "principal", None)
+    org_id = getattr(principal, "org_id", None) if principal is not None else None
+    if org_id:
+        return base if base.org_id == org_id else base.for_org(org_id)
+    return base.unscoped() if base.multi_tenant else base
+
+
 def _agility(request: Request) -> ManagedAgilityService:
-    svc = getattr(request.app.state, "agility", None)
+    store = _store(request)
+    cache = getattr(request.app.state, "agility_by_org", None)
+    if cache is None:
+        cache = request.app.state.agility_by_org = {}
+    svc = cache.get(store.org_id)
     if svc is None:
-        svc = ManagedAgilityService(_store(request))
-        request.app.state.agility = svc
+        svc = cache[store.org_id] = ManagedAgilityService(store)
     return svc
+
+
+def _org_allowed_hosts(request: Request) -> list[str] | None:
+    try:
+        hosts = _store(request).org_settings().get("allowed_hosts")
+    except Exception:  # noqa: BLE001
+        return None
+    return list(hosts) if hosts else None
+
+
+def _rate_limiter(request: Request) -> RateLimiter:
+    lim = getattr(request.app.state, "rate_limiter", None)
+    if lim is None:
+        lim = request.app.state.rate_limiter = RateLimiter()
+    return lim
 
 
 def _actor_meta(request: Request) -> tuple[str, str, str]:
@@ -141,15 +181,22 @@ def _is_private_ip(addr: str) -> bool:
     )
 
 
-def _check_probe_policy(host: str) -> str | None:
-    """Enforce optional allowlist and SSRF private-IP protection. Returns error message or None."""
+def _check_probe_policy(host: str, allowed_hosts: list[str] | None = None) -> str | None:
+    """Enforce deployment + organization allowlists and SSRF private-IP protection.
+
+    Returns an error message or None. In multi-tenant mode private/internal targets are always
+    refused (shared egress), whatever PQC_WEB_ALLOW_PRIVATE says.
+    """
     allowlist_raw = os.environ.get("PQC_WEB_ALLOWED_HOSTS", "").strip()
     if allowlist_raw:
         patterns = [p.strip().lower() for p in allowlist_raw.split(",") if p.strip()]
         if not any(host_matches(host, pat) for pat in patterns):
             return f"Host {host!r} is not in PQC_WEB_ALLOWED_HOSTS."
+    if allowed_hosts:
+        if not any(host_matches(host, pat) for pat in allowed_hosts):
+            return f"Host {host!r} is not in this organization's probe allowlist."
 
-    if os.environ.get("PQC_WEB_ALLOW_PRIVATE", "").lower() in ("1", "true", "yes"):
+    if not multi_tenant_enabled() and os.environ.get("PQC_WEB_ALLOW_PRIVATE", "").lower() in ("1", "true", "yes"):
         return None
 
     try:
@@ -173,11 +220,21 @@ def _check_probe_policy(host: str) -> str | None:
 
 
 def _check_auth(request: Request, min_role: str = "viewer") -> JSONResponse | None:
-    principal, err = check_rbac(request, min_role=min_role, store=_store(request))
+    principal, err = check_rbac(request, min_role=min_role, store=_base_store(request))
     if err is not None:
         body, status_code = err
         return JSONResponse(body, status_code=status_code)
     request.state.principal = principal
+    if (
+        multi_tenant_enabled()
+        and request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and min_role != "viewer"
+        and not _rate_limiter(request).allow(f"org:{principal.org_id}")
+    ):
+        return JSONResponse(
+            {"error": "Rate limit exceeded for this organization; retry in a minute."},
+            status_code=429, headers={"Retry-After": "60"},
+        )
     return None
 
 
@@ -241,21 +298,22 @@ def summarize_cbom(cbom: dict, approved_waivers: set[str] | None = None) -> dict
     }
 
 
-def _run_target_probe(raw_target: str, origin: str = "") -> tuple[dict | None, str | None, int]:
+def _run_target_probe(raw_target: str, origin: str = "",
+                      allowed_hosts: list[str] | None = None) -> tuple[dict | None, str | None, int]:
     try:
         t = parse_target(raw_target)
     except TargetError as exc:
         return None, str(exc), 400
     if t.wildcard:
         return None, "Wildcard targets cannot be probed directly; specify a concrete hostname.", 400
-    if policy_err := _check_probe_policy(t.host):
+    if policy_err := _check_probe_policy(t.host, allowed_hosts):
         return None, policy_err, 403
     if origin:
         try:
             ot = parse_target(origin)
         except TargetError as exc:
             return None, f"Invalid origin: {exc}", 400
-        if origin_err := _check_probe_policy(ot.host):
+        if origin_err := _check_probe_policy(ot.host, allowed_hosts):
             return None, origin_err, 403
 
     if t.protocol == "ssh":
@@ -277,76 +335,130 @@ async def index(request: Request) -> Response:
     return HTMLResponse(DASHBOARD_HTML)
 
 
+def _first_run(request: Request) -> bool:
+    return (not multi_tenant_enabled()) and _base_store(request).user_count() == 0
+
+
 async def login_page(request: Request) -> HTMLResponse:
-    store = _store(request)
     return HTMLResponse(render_login_html(
-        first_run=(store.user_count() == 0),
-        allow_signup=signup_allowed(),
+        first_run=_first_run(request),
+        allow_signup=signup_allowed() or multi_tenant_enabled(),
         default_tab="signin",
+        multi_tenant=multi_tenant_enabled(),
+        invite_token=request.query_params.get("invite", ""),
     ))
 
 
 async def signup_page(request: Request) -> HTMLResponse:
-    store = _store(request)
     return HTMLResponse(render_login_html(
-        first_run=(store.user_count() == 0),
-        allow_signup=signup_allowed(),
+        first_run=_first_run(request),
+        allow_signup=signup_allowed() or multi_tenant_enabled(),
         default_tab="signup",
+        multi_tenant=multi_tenant_enabled(),
+        invite_token=request.query_params.get("invite", ""),
     ))
 
 
-async def api_auth_signup(request: Request) -> JSONResponse:
-    store = _store(request)
-    if not signup_allowed() and store.user_count() > 0:
-        if auth_err := _check_auth(request, min_role="admin"):
-            return JSONResponse({"error": "Self-service signup is disabled by administrator (PQC_ALLOW_SIGNUP=false)."}, status_code=403)
-    try:
-        body = await request.json()
-        user = store.create_user(
-            email=str(body.get("email") or ""),
-            name=str(body.get("name") or ""),
-            password=str(body.get("password") or ""),
-        )
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-    except Exception:  # noqa: BLE001
-        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
-
-    token = store.create_session(user["id"])
-    store.record_activity(
+def _session_response(request: Request, base: PlatformStore, user: dict, org_id: str, status_code: int = 200,
+                      action: str = "user_login") -> JSONResponse:
+    mem = base.get_membership(org_id, user["id"]) or {}
+    token = base.create_session(user["id"], org_id=org_id)
+    out = dict(user)
+    out["role"] = mem.get("role", user.get("role"))
+    org = {"id": org_id, "name": mem.get("org_name", ""), "slug": mem.get("org_slug", "")}
+    base.for_org(org_id).record_activity(
         actor_type="human", actor_name=user["name"], channel="ui",
-        action="user_signup", target=user["email"], status="ok",
-        summary=f"Created account {user['email']} with role '{user['role']}'.",
+        action=action, target=user["email"], status="ok",
+        summary=(f"Created account {user['email']} with role '{out['role']}'." if action == "user_signup"
+                 else f"Signed in as {user['email']} ({out['role']})."),
     )
-    resp = JSONResponse({"user": user}, status_code=201)
+    resp = JSONResponse({"user": out, "org": org, "orgs": base.list_user_orgs(user["id"])}, status_code=status_code)
     resp.set_cookie(
         SESSION_COOKIE, token, httponly=True, samesite="lax",
         secure=_is_https(request), max_age=72 * 3600, path="/",
     )
     return resp
+
+
+async def api_auth_signup(request: Request) -> JSONResponse:
+    base = _base_store(request)
+    multi = multi_tenant_enabled()
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise TypeError
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    client_ip = request.client.host if request.client else "unknown"
+    if multi and not _rate_limiter(request).allow(f"signup-ip:{client_ip}", limit=20):
+        return JSONResponse({"error": "Too many sign-ups from this address; retry in a minute."},
+                            status_code=429, headers={"Retry-After": "60"})
+    invite_tok = str(body.get("invite_token") or "").strip()
+    invite = base.get_pending_invitation(invite_tok) if invite_tok else None
+    if invite_tok and invite is None:
+        return JSONResponse({"error": "Invitation is invalid, expired or already used."}, status_code=400)
+
+    if invite is None and not signup_allowed():
+        if multi or base.user_count() > 0:
+            if multi or _check_auth(request, min_role="admin"):
+                return JSONResponse(
+                    {"error": "Self-service signup is disabled by administrator (PQC_ALLOW_SIGNUP=false)."},
+                    status_code=403,
+                )
+    email = str(body.get("email") or "")
+    name = str(body.get("name") or "")
+    password = str(body.get("password") or "")
+    try:
+        if invite is not None:
+            if email.strip().lower() != invite["email"]:
+                return JSONResponse({"error": "This invitation was issued to a different email address."}, status_code=400)
+            user = base.unscoped().create_user(email=email, name=name, password=password,
+                                               role=invite["role"], org_id=invite["org_id"])
+            base.accept_invitation(invite_tok, user["id"], user["email"])
+            org_id = invite["org_id"]
+        elif multi:
+            # Validate credentials before creating the organization so a bad request leaves nothing behind.
+            if base.get_user_by_email(email) is not None:
+                raise ValueError(f"An account with email {email.strip().lower()!r} already exists.")
+            if "@" not in email or len(password) < 8:
+                base.unscoped().create_user(email=email, name=name, password=password)  # raises the precise error
+            org_name = str(body.get("org_name") or "").strip() or f"{(name or email.split('@')[0]).strip()}'s organization"
+            org = base.create_organization(org_name)
+            try:
+                user = base.unscoped().create_user(email=email, name=name, password=password, org_id=org["id"])
+            except ValueError:
+                base.delete_organization_data(org["id"])
+                raise
+            org_id = org["id"]
+        else:
+            user = _store(request).create_user(email=email, name=name, password=password)
+            org_id = DEFAULT_ORG
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return _session_response(request, base, user, org_id, status_code=201, action="user_signup")
 
 
 async def api_auth_login(request: Request) -> JSONResponse:
-    store = _store(request)
+    base = _base_store(request)
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001
         return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
-    user = store.verify_user_credentials(str(body.get("email") or ""), str(body.get("password") or ""))
+    email_key = str(body.get("email") or "").strip().lower()[:180]
+    client_ip = request.client.host if request.client else "unknown"
+    if not (_rate_limiter(request).allow(f"login-email:{email_key}", limit=10)
+            and _rate_limiter(request).allow(f"login-ip:{client_ip}", limit=30)):
+        return JSONResponse({"error": "Too many sign-in attempts; retry in a minute."},
+                            status_code=429, headers={"Retry-After": "60"})
+    user = base.verify_user_credentials(str(body.get("email") or ""), str(body.get("password") or ""))
     if user is None:
         return JSONResponse({"error": "Invalid email or password."}, status_code=401)
-    token = store.create_session(user["id"])
-    store.record_activity(
-        actor_type="human", actor_name=user["name"], channel="ui",
-        action="user_login", target=user["email"], status="ok",
-        summary=f"Signed in as {user['email']} ({user['role']}).",
-    )
-    resp = JSONResponse({"user": user})
-    resp.set_cookie(
-        SESSION_COOKIE, token, httponly=True, samesite="lax",
-        secure=_is_https(request), max_age=72 * 3600, path="/",
-    )
-    return resp
+    orgs = base.list_user_orgs(user["id"])
+    wanted = str(body.get("org") or "").strip().lower()
+    pick = next((o for o in orgs if wanted and wanted in (o["org_id"], o["org_slug"])), None) or (orgs[0] if orgs else None)
+    if pick is None:
+        return JSONResponse({"error": "Your account is not an active member of any organization."}, status_code=403)
+    return _session_response(request, base, user, pick["org_id"])
 
 
 async def api_auth_token_login(request: Request) -> JSONResponse:
@@ -355,7 +467,8 @@ async def api_auth_token_login(request: Request) -> JSONResponse:
     except Exception:  # noqa: BLE001
         return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
     raw_tok = str(body.get("token") or "").strip()
-    principal, err = validate_raw_token(raw_tok, actor_type="human", actor_name="token-user", channel="ui")
+    principal, err = validate_raw_token(raw_tok, actor_type="human", actor_name="token-user", channel="ui",
+                                        store=_base_store(request))
     if err or principal is None:
         return JSONResponse({"error": err or "Invalid API key or SSO token."}, status_code=401)
     resp = JSONResponse({"principal": principal.to_dict()})
@@ -369,7 +482,7 @@ async def api_auth_token_login(request: Request) -> JSONResponse:
 async def api_auth_logout(request: Request) -> JSONResponse:
     sess = request.cookies.get(SESSION_COOKIE, "").strip()
     if sess:
-        _store(request).delete_session(sess)
+        _base_store(request).delete_session(sess)
     resp = JSONResponse({"signed_out": True})
     resp.delete_cookie(SESSION_COOKIE, path="/")
     resp.delete_cookie(TOKEN_COOKIE, path="/")
@@ -389,7 +502,11 @@ async def api_users_update(request: Request) -> JSONResponse:
         body = await request.json()
         role = str(body.get("role") or "")
         active = body.get("active") if "active" in body else None
-        rec = _store(request).update_user_role(request.path_params["user_id"], role, active=active)
+        uid = request.path_params["user_id"]
+        admins = [u for u in _store(request).list_users() if u["role"] == "admin" and u["active"]]
+        if [u["id"] for u in admins] == [uid] and (role != "admin" or active is False):
+            return JSONResponse({"error": "An organization must keep at least one active admin."}, status_code=400)
+        rec = _store(request).update_user_role(uid, role, active=active)
     except (ValueError, TypeError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     if rec is None:
@@ -423,8 +540,10 @@ async def health(request: Request) -> JSONResponse:
         "version": API_VERSION,
         "liboqs_version": liboqs_ver,
         "openssl_mlkem": openssl_mlkem,
-        "scan_root_configured": bool(os.environ.get("PQC_WEB_SCAN_ROOT", "").strip()),
-        "auth_enabled": auth_required(_store(request)),
+        "scan_root_configured": bool(os.environ.get("PQC_WEB_SCAN_ROOT", "").strip()) and not multi_tenant_enabled(),
+        "auth_enabled": auth_required(_base_store(request)),
+        "multi_tenant": multi_tenant_enabled(),
+        "database": _base_store(request).db.backend,
         "rbac_enabled": bool(os.environ.get("PQC_RBAC_KEYS", "").strip()),
         "oidc_enabled": bool(
             os.environ.get("PQC_OIDC_JWKS_URL", "").strip()
@@ -442,7 +561,11 @@ async def health(request: Request) -> JSONResponse:
 async def api_auth_whoami(request: Request) -> JSONResponse:
     if auth_err := _check_auth(request, min_role="viewer"):
         return auth_err
-    return JSONResponse({"principal": request.state.principal.to_dict()})
+    principal = request.state.principal
+    out = {"principal": principal.to_dict(), "multi_tenant": multi_tenant_enabled()}
+    if principal.user_id:
+        out["orgs"] = _base_store(request).list_user_orgs(principal.user_id)
+    return JSONResponse(out)
 
 
 async def openapi_json(request: Request) -> JSONResponse:
@@ -491,7 +614,7 @@ async def api_probe(request: Request) -> JSONResponse:
     origin = str(body.get("origin") or "").strip()
     if not raw_target:
         return JSONResponse({"error": "Missing required field 'target'."}, status_code=400)
-    res, err, code = _run_target_probe(raw_target, origin)
+    res, err, code = _run_target_probe(raw_target, origin, _org_allowed_hosts(request))
     if err:
         return JSONResponse({"error": err}, status_code=code)
     grade = grade_endpoint(res)
@@ -516,6 +639,12 @@ async def api_scan(request: Request) -> JSONResponse:
     if auth_err := _check_auth(request, min_role="operator"):
         return auth_err
     scan_root_raw = os.environ.get("PQC_WEB_SCAN_ROOT", "").strip()
+    if multi_tenant_enabled():
+        return JSONResponse(
+            {"error": "Server-side repository scanning is disabled in multi-tenant mode; upload a CBOM "
+                      "(POST /api/v1/cbom/analyze?save=true) or an artifact (POST /api/v1/scan/artifact)."},
+            status_code=403,
+        )
     if not scan_root_raw:
         return JSONResponse(
             {"error": "Repository scanning is disabled (set PQC_WEB_SCAN_ROOT to an authorized mounted directory)."},
@@ -755,7 +884,7 @@ async def api_vendor_probe(request: Request) -> JSONResponse:
     vendor = store.get_vendor(vid)
     if vendor is None:
         return JSONResponse({"error": f"Unknown vendor {vid!r}."}, status_code=404)
-    res, err, code = _run_target_probe(vendor["primary_host"])
+    res, err, code = _run_target_probe(vendor["primary_host"], "", _org_allowed_hosts(request))
     if err:
         return JSONResponse({"error": err}, status_code=code)
     grade = grade_endpoint(res)
@@ -1060,7 +1189,7 @@ async def api_canary_run(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=400)
     if t.wildcard:
         return JSONResponse({"error": "Wildcard targets cannot be canary-tested directly."}, status_code=400)
-    if policy_err := _check_probe_policy(t.host):
+    if policy_err := _check_probe_policy(t.host, _org_allowed_hosts(request)):
         return JSONResponse({"error": policy_err}, status_code=403)
 
     result = run_pqc_canary(t.host, t.port)
@@ -1110,7 +1239,11 @@ async def api_monitor_run(request: Request) -> JSONResponse:
     except Exception:  # noqa: BLE001
         return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
     reprobe = bool((body or {}).get("reprobe_endpoints", False))
-    res = run_drift_check(_store(request), reprobe_endpoints=reprobe, probe_fn=_run_target_probe)
+    allowed = _org_allowed_hosts(request)
+    res = run_drift_check(
+        _store(request), reprobe_endpoints=reprobe,
+        probe_fn=lambda target, origin="": _run_target_probe(target, origin, allowed),
+    )
     return JSONResponse(res)
 
 
@@ -1160,19 +1293,48 @@ async def api_webhooks_delete(request: Request) -> JSONResponse:
 
 
 # ------------------------------------------------------------------ Stage 6: 10x Breakthroughs (1-5)
+def _trust_context(request: Request) -> tuple[PlatformStore | None, str | None, Response | None]:
+    """Resolve which organization's Trust Center to show: (store, display_name, error_response).
+
+    Single-tenant keeps PQC_TRUST_PUBLIC semantics. Multi-tenant: `?org=<slug>` is public only when
+    that organization enabled `trust_public`; otherwise members see their own org after sign-in.
+    Unknown and private orgs both answer 404 so slugs cannot be enumerated.
+    """
+    if not multi_tenant_enabled():
+        if not trust_center_is_public():
+            if auth_err := _check_auth(request, min_role="viewer"):
+                return None, None, auth_err
+        return _store(request), request.query_params.get("org"), None
+    base = _base_store(request)
+    slug = (request.query_params.get("org") or "").strip().lower()
+    org = base.get_organization_by_slug(slug) if slug else None
+    if org is not None and org["status"] == "active" and org["settings"].get("trust_public"):
+        return base.for_org(org["id"]), org["settings"].get("trust_org_name") or org["name"], None
+    principal, _err = authenticate_request(request, store=base)
+    if principal is None or not principal.org_id:
+        if slug:
+            return None, None, JSONResponse({"error": "Trust Center not found."}, status_code=404)
+        return None, None, JSONResponse({"error": "Pass ?org=<slug> for a public Trust Center, or sign in."}, status_code=401)
+    if slug and principal.org_slug != slug:
+        return None, None, JSONResponse({"error": "Trust Center not found."}, status_code=404)
+    request.state.principal = principal
+    own = base.get_organization(principal.org_id) or {}
+    return base.for_org(principal.org_id), (own.get("settings") or {}).get("trust_org_name") or own.get("name"), None
+
+
 async def trust_center_page(request: Request) -> Response:
-    if not trust_center_is_public():
-        if auth_err := _check_auth(request, min_role="viewer"):
-            return auth_err
-    summary = build_trust_summary(_store(request), org_name=request.query_params.get("org"))
+    store, org_name, err = _trust_context(request)
+    if err is not None:
+        return err
+    summary = build_trust_summary(store, org_name=org_name)
     return HTMLResponse(render_trust_center_html(summary, _base_url(request)))
 
 
 async def trust_center_badge(request: Request) -> Response:
-    if not trust_center_is_public():
-        if auth_err := _check_auth(request, min_role="viewer"):
-            return auth_err
-    summary = build_trust_summary(_store(request), org_name=request.query_params.get("org"))
+    store, org_name, err = _trust_context(request)
+    if err is not None:
+        return err
+    summary = build_trust_summary(store, org_name=org_name)
     return Response(
         render_trust_badge_svg(summary),
         media_type="image/svg+xml",
@@ -1181,17 +1343,16 @@ async def trust_center_badge(request: Request) -> Response:
 
 
 async def api_trust_summary(request: Request) -> JSONResponse:
-    if not trust_center_is_public():
-        if auth_err := _check_auth(request, min_role="viewer"):
-            return auth_err
-    return JSONResponse(build_trust_summary(_store(request), org_name=request.query_params.get("org")))
+    store, org_name, err = _trust_context(request)
+    if err is not None:
+        return err
+    return JSONResponse(build_trust_summary(store, org_name=org_name))
 
 
 async def api_trust_verify(request: Request) -> JSONResponse:
-    if not trust_center_is_public():
-        if auth_err := _check_auth(request, min_role="viewer"):
-            return auth_err
-    store = _store(request)
+    store, _org_name, err = _trust_context(request)
+    if err is not None:
+        return err
     atts = store.list_attestations(limit=1)
     if not atts:
         return JSONResponse({"valid": False, "error": "No ML-DSA attestation has been signed yet."}, status_code=404)
@@ -1305,6 +1466,16 @@ async def api_github_pr(request: Request) -> JSONResponse:
 async def api_github_webhook(request: Request) -> JSONResponse:
     raw = await request.body()
     secret = os.environ.get("PQC_GITHUB_WEBHOOK_SECRET", "").strip()
+    store = _store(request)
+    if multi_tenant_enabled():
+        # Per-organization webhook URL: /api/v1/integrations/github/webhook?org=<slug>, signed with
+        # the org's own `github_webhook_secret` (mandatory in shared mode).
+        org = _base_store(request).get_organization_by_slug(request.query_params.get("org", ""))
+        org_secret = ((org or {}).get("settings") or {}).get("github_webhook_secret", "")
+        if org is None or org["status"] != "active" or not org_secret:
+            return JSONResponse({"error": "Unknown organization or webhook secret not configured."}, status_code=404)
+        secret = org_secret
+        store = _base_store(request).for_org(org["id"])
     if secret:
         sig = request.headers.get("x-hub-signature-256", "")
         if not verify_github_webhook_signature(raw, sig, secret):
@@ -1314,7 +1485,7 @@ async def api_github_webhook(request: Request) -> JSONResponse:
     except Exception:  # noqa: BLE001
         return JSONResponse({"error": "Webhook payload must be valid JSON."}, status_code=400)
     event_type = request.headers.get("x-github-event", "push").strip() or "push"
-    return JSONResponse(handle_github_webhook(_store(request), event_type, payload))
+    return JSONResponse(handle_github_webhook(store, event_type, payload))
 
 
 async def api_roadmap_simulate(request: Request) -> JSONResponse:
@@ -1347,6 +1518,216 @@ async def api_evidence_pack_zip(request: Request) -> Response:
     )
 
 
+# ------------------------------------------------------------------ organizations (tenant self-service)
+async def _json_body(request: Request) -> dict | None:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _audit(request: Request, action: str, target: str, summary: str) -> None:
+    atype, aname, ach = _actor_meta(request)
+    _store(request).record_activity(actor_type=atype, actor_name=aname, channel=ach,
+                                    action=action, target=target, status="ok", summary=summary)
+
+
+def _mask_org_secrets(org: dict, *, admin: bool) -> dict:
+    settings = dict(org.get("settings") or {})
+    if settings.get("github_webhook_secret"):
+        if admin:
+            settings["github_webhook_secret"] = "********"
+        else:
+            settings.pop("github_webhook_secret")
+    org["settings"] = settings
+    return org
+
+
+async def api_org_get(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="viewer"):
+        return auth_err
+    org = _base_store(request).get_organization(request.state.principal.org_id)
+    if org is None:
+        return JSONResponse({"error": "Organization not found."}, status_code=404)
+    org = _mask_org_secrets(org, admin=request.state.principal.has_role("admin"))
+    return JSONResponse({"org": org, "multi_tenant": multi_tenant_enabled()})
+
+
+async def api_org_update(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    body = await _json_body(request)
+    if body is None:
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    try:
+        org = _base_store(request).update_organization(
+            request.state.principal.org_id,
+            name=str(body["name"]) if body.get("name") else None,
+            settings=body.get("settings") if isinstance(body.get("settings"), dict) else None,
+        )
+    except (ValueError, TypeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if org is None:
+        return JSONResponse({"error": "Organization not found."}, status_code=404)
+    _audit(request, "update_org", org["slug"], f"Updated organization settings ({', '.join(sorted(body))}).")
+    return JSONResponse({"org": _mask_org_secrets(org, admin=True)})
+
+
+async def api_org_keys_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    return JSONResponse({"api_keys": _store(request).list_api_keys()})
+
+
+async def api_org_keys_create(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    body = await _json_body(request)
+    if body is None:
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    principal = request.state.principal
+    try:
+        rec = _store(request).create_api_key(
+            name=str(body.get("name") or ""), role=str(body.get("role") or "operator"),
+            created_by=principal.email or principal.name,
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    _audit(request, "create_api_key", rec["name"], f"Created {rec['role']} API key {rec['prefix']}...")
+    return JSONResponse({"api_key": rec, "note": "Store this key now; it is shown only once."}, status_code=201)
+
+
+async def api_org_keys_revoke(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    if not _store(request).revoke_api_key(request.path_params["key_id"]):
+        return JSONResponse({"error": "API key not found."}, status_code=404)
+    _audit(request, "revoke_api_key", request.path_params["key_id"], "Revoked organization API key.")
+    return JSONResponse({"revoked": True})
+
+
+async def api_org_invites_list(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    return JSONResponse({"invitations": _store(request).list_invitations()})
+
+
+async def api_org_invites_create(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    body = await _json_body(request)
+    if body is None:
+        return JSONResponse({"error": "Request body must be valid JSON."}, status_code=400)
+    principal = request.state.principal
+    try:
+        inv = _store(request).create_invitation(
+            email=str(body.get("email") or ""), role=str(body.get("role") or "operator"),
+            invited_by=principal.email or principal.name,
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    inv["accept_url"] = f"{_base_url(request)}/signup?invite={inv['token']}"
+    _audit(request, "invite_member", inv["email"], f"Invited {inv['email']} as {inv['role']}.")
+    return JSONResponse({"invitation": inv, "note": "Share accept_url with the invitee; it is shown only once."},
+                        status_code=201)
+
+
+async def api_org_invites_revoke(request: Request) -> JSONResponse:
+    if auth_err := _check_auth(request, min_role="admin"):
+        return auth_err
+    if not _store(request).revoke_invitation(request.path_params["invitation_id"]):
+        return JSONResponse({"error": "Invitation not found."}, status_code=404)
+    return JSONResponse({"revoked": True})
+
+
+async def api_invitation_accept(request: Request) -> JSONResponse:
+    """A signed-in user joins another organization with an invitation token."""
+    base = _base_store(request)
+    sess = request.cookies.get(SESSION_COOKIE, "").strip()
+    user = base.get_session_user(sess) if sess else None
+    if user is None:
+        return JSONResponse({"error": "Sign in first, then accept the invitation."}, status_code=401)
+    body = await _json_body(request) or {}
+    try:
+        inv = base.accept_invitation(str(body.get("token") or ""), user["id"], user["email"])
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    base.switch_session_org(sess, inv["org_id"])
+    return JSONResponse({"joined": {"org_id": inv["org_id"], "org_name": inv["org_name"], "role": inv["role"]},
+                         "orgs": base.list_user_orgs(user["id"])})
+
+
+async def api_auth_switch_org(request: Request) -> JSONResponse:
+    base = _base_store(request)
+    sess = request.cookies.get(SESSION_COOKIE, "").strip()
+    body = await _json_body(request) or {}
+    if not sess or not base.switch_session_org(sess, str(body.get("org_id") or "")):
+        return JSONResponse({"error": "Not a member of that organization."}, status_code=403)
+    user = base.get_session_user(sess)
+    return JSONResponse({"org": {"id": user["org_id"], "name": user["org_name"], "slug": user["org_slug"]},
+                         "role": user["role"]})
+
+
+# ------------------------------------------------------------------ platform operator (no tenant data access)
+def _platform_guard(request: Request) -> JSONResponse | None:
+    _principal, err = check_platform_admin(request, store=_base_store(request))
+    if err is not None:
+        return JSONResponse(err[0], status_code=err[1])
+    return None
+
+
+async def api_platform_orgs(request: Request) -> JSONResponse:
+    if guard := _platform_guard(request):
+        return guard
+    orgs = _base_store(request).list_organizations()
+    for o in orgs:  # metadata only: never tenant settings or secrets
+        o["settings"] = {"trust_public": bool(o["settings"].get("trust_public"))}
+    return JSONResponse({"organizations": orgs, "multi_tenant": multi_tenant_enabled()})
+
+
+async def api_platform_org_update(request: Request) -> JSONResponse:
+    if guard := _platform_guard(request):
+        return guard
+    body = await _json_body(request) or {}
+    org_id = request.path_params["org_id"]
+    if org_id == DEFAULT_ORG and not multi_tenant_enabled() and body.get("status") == "suspended":
+        return JSONResponse({"error": "The default workspace cannot be suspended in single-tenant mode."}, status_code=400)
+    try:
+        org = _base_store(request).update_organization(org_id, status=body.get("status"))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if org is None:
+        return JSONResponse({"error": "Organization not found."}, status_code=404)
+    return JSONResponse({"org": {k: org[k] for k in ("id", "name", "slug", "status", "plan", "created_at")}})
+
+
+async def api_platform_org_delete(request: Request) -> JSONResponse:
+    if guard := _platform_guard(request):
+        return guard
+    base = _base_store(request)
+    org = base.get_organization(request.path_params["org_id"])
+    if org is None:
+        return JSONResponse({"error": "Organization not found."}, status_code=404)
+    if org["id"] == DEFAULT_ORG and not multi_tenant_enabled():
+        return JSONResponse({"error": "The default workspace cannot be deleted in single-tenant mode."}, status_code=400)
+    if request.query_params.get("confirm") != org["slug"]:
+        return JSONResponse({"error": f"Permanent deletion: repeat with ?confirm={org['slug']}"}, status_code=400)
+    getattr(request.app.state, "agility_by_org", {}).pop(org["id"], None)
+    return JSONResponse({"deleted": org["id"], "rows": base.delete_organization_data(org["id"])})
+
+
+def _drift_all_orgs(base: PlatformStore) -> None:
+    for org_id in base.list_active_org_ids():
+        tenant = base.for_org(org_id)
+        allowed = tenant.org_settings().get("allowed_hosts") or None
+        try:
+            run_drift_check(tenant, reprobe_endpoints=True,
+                            probe_fn=lambda target, origin="", _a=allowed: _run_target_probe(target, origin, _a))
+        except Exception:  # noqa: BLE001  (one tenant's failure must not stop the others)
+            pass
+
+
 def create_app(db_path: str | Path | None = None) -> Starlette:
     @asynccontextmanager
     async def lifespan(app_inst: Starlette):
@@ -1360,9 +1741,7 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
                 while True:
                     await asyncio.sleep(interval)
                     try:
-                        await asyncio.to_thread(
-                            run_drift_check, app_inst.state.store, reprobe_endpoints=True, probe_fn=_run_target_probe
-                        )
+                        await asyncio.to_thread(_drift_all_orgs, app_inst.state.store)
                     except Exception:  # noqa: BLE001
                         pass
             task = asyncio.create_task(_drift_loop())
@@ -1391,6 +1770,20 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
         Route("/api/v1/auth/logout", api_auth_logout, methods=["POST"]),
         Route("/api/v1/users", api_users_list, methods=["GET"]),
         Route("/api/v1/users/{user_id}", api_users_update, methods=["PATCH"]),
+        # Organizations: tenant self-service & platform operator
+        Route("/api/v1/auth/switch-org", api_auth_switch_org, methods=["POST"]),
+        Route("/api/v1/org", api_org_get, methods=["GET"]),
+        Route("/api/v1/org", api_org_update, methods=["PATCH"]),
+        Route("/api/v1/org/api-keys", api_org_keys_list, methods=["GET"]),
+        Route("/api/v1/org/api-keys", api_org_keys_create, methods=["POST"]),
+        Route("/api/v1/org/api-keys/{key_id}", api_org_keys_revoke, methods=["DELETE"]),
+        Route("/api/v1/org/invitations", api_org_invites_list, methods=["GET"]),
+        Route("/api/v1/org/invitations", api_org_invites_create, methods=["POST"]),
+        Route("/api/v1/org/invitations/{invitation_id}", api_org_invites_revoke, methods=["DELETE"]),
+        Route("/api/v1/invitations/accept", api_invitation_accept, methods=["POST"]),
+        Route("/api/v1/platform/orgs", api_platform_orgs, methods=["GET"]),
+        Route("/api/v1/platform/orgs/{org_id}", api_platform_org_update, methods=["PATCH"]),
+        Route("/api/v1/platform/orgs/{org_id}", api_platform_org_delete, methods=["DELETE"]),
         Route("/api/v1/activity", api_activity_list, methods=["GET"]),
         Route("/api/v1/probe", api_probe, methods=["POST"]),
         Route("/api/v1/scan", api_scan, methods=["POST"]),
@@ -1438,7 +1831,8 @@ def create_app(db_path: str | Path | None = None) -> Starlette:
         Route("/api/v1/roadmap/simulate", api_roadmap_simulate, methods=["GET"]),
         Route("/api/v1/compliance/evidence-pack.zip", api_evidence_pack_zip, methods=["GET"]),
     ])
-    application.state.store = PlatformStore(db_path)
+    store = PlatformStore(db_path)
+    application.state.store = store.unscoped() if store.multi_tenant else store
     return application
 
 
