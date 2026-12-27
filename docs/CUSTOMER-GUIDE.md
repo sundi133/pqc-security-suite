@@ -54,7 +54,7 @@ Open **`http://localhost:8080`** (omit `PQC_WEB_API_KEY` for local unauthenticat
 **Shared multi-tenant SaaS on Railway:** one deployment serving many customer organizations
 (Railway Postgres, per-org isolation, org API keys, invitations, platform operator API). Set
 `PQC_MULTI_TENANT=true` and `DATABASE_URL=${{Postgres.DATABASE_URL}}`; see
-[MULTI-TENANT-SAAS.md](MULTI-TENANT-SAAS.md) for the full setup.
+[MULTI-TENANT-SAAS.md](MULTI-TENANT-SAAS.md) for the full setup (including Supabase as the database).
 
 ### Option C — Enterprise VPC / Air-Gapped Kubernetes
 Deploy the hardened, non-root Control Plane, scheduled audit CronJob, and optional passive Shadow-Crypto Sensor DaemonSet:
