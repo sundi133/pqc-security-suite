@@ -35,6 +35,36 @@ the first time the new version opens them.
 4. **Deploy and open the HTTPS URL.** The first customer clicks *Create Account*, enters an
    organization name, and becomes that organization's admin.
 
+## Using Supabase instead of Railway Postgres
+
+Any Postgres works as `DATABASE_URL`. To use Supabase, skip *Add PostgreSQL* in Railway, then:
+
+1. **Lock the tables out of Supabase's Data API before the first deploy.** Supabase grants new tables
+   in `public` to the `anon` and `authenticated` roles, and the anon key is public by design. Without
+   this step, anyone holding it could read every tenant's data, password hashes included, through
+   Supabase's REST/GraphQL endpoints. In the Supabase **SQL Editor**, run
+   [`deploy/supabase-lockdown.sql`](../deploy/supabase-lockdown.sql). It revokes the API roles' default
+   privileges and existing grants, and enables RLS with no policies (deny by default). The Control Plane
+   connects as `postgres`, owns the tables and is unaffected. **Run it again once after the first boot**
+   so RLS is also enabled on the newly created tables, and after upgrades that add tables. Its final
+   query should return no rows. Prefer a dedicated Supabase project, not one shared with a frontend
+   that uses the anon key.
+2. **Use the Session pooler connection string** (Supabase → *Connect* → *Session pooler*, port `5432`):
+
+   ```
+   postgresql://postgres.<project-ref>:<PASSWORD>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
+   ```
+
+   - The *Direct connection* host (`db.<ref>.supabase.co`) is IPv6-only unless you enable Supabase's
+     IPv4 add-on.
+   - The *Transaction pooler* (port `6543`) does not support the server-side prepared statements
+     psycopg uses for repeated queries.
+   - URL-encode special characters in the password (`@` → `%40`, `#` → `%23`, `/` → `%2F`).
+3. **Railway variables:** set `DATABASE_URL` to that URL and `PQC_DB_POOL_SIZE=5`. Session-mode pool
+   limits are small on lower plans, and the default pool size is 10. Then set `PQC_MULTI_TENANT`,
+   `PQC_PLATFORM_ADMIN_KEY` and `PQC_MASTER_KEY` as above.
+4. **Deploy in a Railway region close to your Supabase region.** Every API call makes database round-trips.
+
 ## What changes in multi-tenant mode
 
 | Area | Single-tenant (default) | Multi-tenant (`PQC_MULTI_TENANT=true`) |
